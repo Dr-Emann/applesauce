@@ -1,0 +1,44 @@
+# Reports how each macOS version handles in-place compression, see issue #273.
+# Read the results in the job log or summary: the jobs pass whatever the kernel does.
+name: Probe in-place compression
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - crates/applesauce/examples/probe_in_place.rs
+      - .github/workflows/probe-in-place.yml
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-14, macos-15, macos-15-intel, macos-26]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build -p applesauce --example probe_in_place
+      - name: Probe APFS
+        run: |
+          set -o pipefail
+          target/debug/examples/probe_in_place "$RUNNER_TEMP" | tee apfs.txt
+      - name: Probe HFS+
+        if: always()
+        run: |
+          set -o pipefail
+          hdiutil create -size 200m -fs HFS+ -volname probehfs "$RUNNER_TEMP/hfs.dmg"
+          hdiutil attach -nobrowse -mountpoint "$RUNNER_TEMP/hfs" "$RUNNER_TEMP/hfs.dmg"
+          target/debug/examples/probe_in_place "$RUNNER_TEMP/hfs" | tee hfs.txt
+      - name: Summary
+        if: always()
+        run: |
+          for f in apfs hfs; do
+            { echo "## $f"; echo '```'; cat "$f.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          done

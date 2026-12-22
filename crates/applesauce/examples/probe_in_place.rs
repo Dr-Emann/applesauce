@@ -1,0 +1,964 @@
+//! Probe for how the running kernel/filesystem handles in-place compression.
+//!
+//! See <https://github.com/Dr-Emann/applesauce/issues/273>. APFS is closed source, so the only way
+//! to find out whether `fcntl(F_MAKECOMPRESSED)` and its possible alternatives work there is to try
+//! them. This reports what happens rather than asserting anything: it exits successfully even if
+//! nothing is supported.
+//!
+//! ```text
+//! cargo run -p applesauce --example probe_in_place -- [DIR] [STRESS_SECONDS]
+//! ```
+//!
+//! Only files inside a new temp dir in `DIR` (default: the system temp dir) are touched.
+
+use std::collections::BTreeMap;
+use std::ffi::{CStr, CString};
+use std::fmt::Display;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::macos::fs::MetadataExt as _;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileExt, MetadataExt as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::{env, mem, ptr, thread};
+
+const F_MAKECOMPRESSED: libc::c_int = 80;
+const F_BARRIERFSYNC: libc::c_int = 85;
+// _IOWR('A', 20, struct fsioc_cas_bsdflags)
+const FSIOC_CAS_BSDFLAGS: libc::c_ulong = 0xC00C_4114;
+// _IOWR('A', 21, uint32_t)
+const FSIOC_FD_ONLY_OPEN_ONCE: libc::c_ulong = 0xC004_4115;
+
+const DECMPFS: &CStr = c"com.apple.decmpfs";
+const RSRC: &CStr = c"com.apple.ResourceFork";
+const BLOCK: usize = 64 * 1024;
+const LEN: usize = 200_000;
+
+extern "C" {
+    fn ffsctl(
+        fd: libc::c_int,
+        request: libc::c_ulong,
+        data: *mut libc::c_void,
+        options: libc::c_uint,
+    ) -> libc::c_int;
+}
+
+#[repr(C)]
+struct CasBsdFlags {
+    expected: u32,
+    new: u32,
+    actual: u32,
+}
+
+fn check(rc: libc::c_int) -> io::Result<()> {
+    if rc == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn errno_name(e: &io::Error) -> String {
+    let name = match e.raw_os_error() {
+        Some(libc::EPERM) => "EPERM",
+        Some(libc::EBADF) => "EBADF",
+        Some(libc::EACCES) => "EACCES",
+        Some(libc::EBUSY) => "EBUSY",
+        Some(libc::EINVAL) => "EINVAL",
+        Some(libc::ENOTTY) => "ENOTTY",
+        Some(libc::ENOTSUP) => "ENOTSUP",
+        Some(libc::ESTALE) => "ESTALE",
+        Some(libc::EAGAIN) => "EAGAIN",
+        Some(libc::ENOENT) => "ENOENT",
+        _ => return e.to_string(),
+    };
+    name.to_owned()
+}
+
+fn show<T: Display>(r: &io::Result<T>) -> String {
+    match r {
+        Ok(v) => v.to_string(),
+        Err(e) => errno_name(e),
+    }
+}
+
+fn show_ok(r: &io::Result<()>) -> String {
+    show(&r.as_ref().map(|()| "ok").map_err(clone_err))
+}
+
+fn clone_err(e: &io::Error) -> io::Error {
+    match e.raw_os_error() {
+        Some(code) => io::Error::from_raw_os_error(code),
+        None => io::Error::other(e.to_string()),
+    }
+}
+
+fn cstr(path: &Path) -> CString {
+    CString::new(path.as_os_str().as_bytes()).unwrap()
+}
+
+fn make_compressed(f: &File, gen: u32) -> io::Result<()> {
+    // SAFETY: fd is valid, the argument is passed by value
+    check(unsafe { libc::fcntl(f.as_raw_fd(), F_MAKECOMPRESSED, libc::c_ulong::from(gen)) })
+}
+
+fn sync(f: &File, cmd: Option<libc::c_int>) -> io::Result<()> {
+    match cmd {
+        // SAFETY: fd is valid, these commands take no argument
+        Some(cmd) => check(unsafe { libc::fcntl(f.as_raw_fd(), cmd) }),
+        // SAFETY: fd is valid
+        None => check(unsafe { libc::fsync(f.as_raw_fd()) }),
+    }
+}
+
+/// The write generation counter, or `ENOTSUP` if the filesystem doesn't return it
+fn gen_count(f: &File) -> io::Result<u32> {
+    // SAFETY: attrlist is plain old data
+    let mut attrs: libc::attrlist = unsafe { mem::zeroed() };
+    attrs.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+    attrs.commonattr = libc::ATTR_CMN_RETURNED_ATTRS | libc::ATTR_CMN_GEN_COUNT;
+    // length, attribute_set_t (5 words), gen count
+    let mut buf = [0u32; 7];
+    // SAFETY: both pointers are valid, and the size matches the buffer
+    check(unsafe {
+        libc::fgetattrlist(
+            f.as_raw_fd(),
+            ptr::from_mut(&mut attrs).cast(),
+            buf.as_mut_ptr().cast(),
+            size_of_val(&buf),
+            libc::FSOPT_ATTR_CMN_EXTENDED,
+        )
+    })?;
+    if buf[1] & libc::ATTR_CMN_GEN_COUNT == 0 {
+        return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
+    }
+    Ok(buf[6])
+}
+
+fn cas_flags(f: &File, expected: u32, new: u32) -> io::Result<()> {
+    let mut cas = CasBsdFlags {
+        expected,
+        new,
+        actual: !0,
+    };
+    // SAFETY: fd is valid, and data points to the struct this ioctl expects
+    check(unsafe {
+        ffsctl(
+            f.as_raw_fd(),
+            FSIOC_CAS_BSDFLAGS,
+            ptr::from_mut(&mut cas).cast(),
+            0,
+        )
+    })?;
+    if cas.actual != expected {
+        return Err(io::Error::other(format!(
+            "flags mismatch (actual {:#x})",
+            cas.actual
+        )));
+    }
+    Ok(())
+}
+
+fn only_open_once(f: &File) -> io::Result<()> {
+    let mut arg = 0u32;
+    // SAFETY: fd is valid, and data points to the u32 this ioctl expects
+    check(unsafe {
+        ffsctl(
+            f.as_raw_fd(),
+            FSIOC_FD_ONLY_OPEN_ONCE,
+            ptr::from_mut(&mut arg).cast(),
+            0,
+        )
+    })
+}
+
+fn fchflags(f: &File, flags: u32) -> io::Result<()> {
+    // SAFETY: fd is valid
+    check(unsafe { libc::fchflags(f.as_raw_fd(), flags) })
+}
+
+fn rename_swap(a: &Path, b: &Path) -> io::Result<()> {
+    let (a, b) = (cstr(a), cstr(b));
+    // SAFETY: both are valid, null terminated strings
+    check(unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) })
+}
+
+fn set_xattr(f: &File, name: &CStr, data: &[u8], offset: usize) -> io::Result<()> {
+    // SAFETY: fd, name, and data are all valid
+    check(unsafe {
+        libc::fsetxattr(
+            f.as_raw_fd(),
+            name.as_ptr(),
+            data.as_ptr().cast(),
+            data.len(),
+            u32::try_from(offset).unwrap(),
+            libc::XATTR_SHOWCOMPRESSION,
+        )
+    })
+}
+
+fn remove_xattr(f: &File, name: &CStr) -> io::Result<()> {
+    // SAFETY: fd and name are valid
+    check(unsafe { libc::fremovexattr(f.as_raw_fd(), name.as_ptr(), libc::XATTR_SHOWCOMPRESSION) })
+}
+
+struct Mapping(*mut libc::c_void, usize);
+
+impl Mapping {
+    fn new(f: &File, len: usize, prot: libc::c_int) -> io::Result<Self> {
+        // SAFETY: requesting a new mapping of a valid fd
+        let p = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                len,
+                prot,
+                libc::MAP_SHARED,
+                f.as_raw_fd(),
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(p, len))
+    }
+
+    fn poke(&self, byte: u8) {
+        // SAFETY: only called on writable mappings, which are at least one byte long
+        unsafe { self.0.cast::<u8>().write_volatile(byte) }
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY: we own this mapping
+        unsafe { libc::munmap(self.0, self.1) };
+    }
+}
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i ^ (i >> 8) ^ 0x5A) as u8).collect()
+}
+
+/// LZVN decmpfs data, using only "stored" blocks, so the probe doesn't depend on a compressor.
+///
+/// Returns the decmpfs xattr, and the resource fork
+fn payload(data: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
+    const STORED: u8 = 0x06;
+    let inline = data.len() < 3000;
+    let mut xattr = b"fpmc".to_vec();
+    xattr.extend(if inline { 7u32 } else { 8u32 }.to_le_bytes());
+    xattr.extend((data.len() as u64).to_le_bytes());
+    if inline {
+        xattr.push(STORED);
+        xattr.extend(data);
+        return (xattr, None);
+    }
+
+    let mut offset = (data.len().div_ceil(BLOCK) + 1) * 4;
+    let mut fork = Vec::with_capacity(offset + data.len() + data.len() / BLOCK + 1);
+    fork.extend((offset as u32).to_le_bytes());
+    for block in data.chunks(BLOCK) {
+        offset += block.len() + 1;
+        fork.extend((offset as u32).to_le_bytes());
+    }
+    for block in data.chunks(BLOCK) {
+        fork.push(STORED);
+        fork.extend(block);
+    }
+    (xattr, Some(fork))
+}
+
+/// Write the compressed form of `data` next to the existing data fork
+fn prepare(f: &File, data: &[u8]) -> io::Result<()> {
+    let (xattr, fork) = payload(data);
+    if let Some(fork) = fork {
+        set_xattr(f, RSRC, &fork, 0)?;
+    }
+    set_xattr(f, DECMPFS, &xattr, 0)
+}
+
+fn unprepare(f: &File) {
+    let _ = remove_xattr(f, DECMPFS);
+    let _ = remove_xattr(f, RSRC);
+}
+
+fn open_rw(path: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).write(true).open(path)
+}
+
+fn read_all(f: &File, len: usize) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0; len];
+    f.read_exact_at(&mut buf, 0)?;
+    Ok(buf)
+}
+
+fn describe(path: &Path, expected: &[u8]) -> String {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) => return format!("stat failed: {}", errno_name(&e)),
+    };
+    let content = match fs::read(path) {
+        Ok(data) if data == expected => "INTACT".to_owned(),
+        Ok(data) if data.is_empty() => "EMPTY (data lost)".to_owned(),
+        Ok(data) if data.iter().all(|&b| b == 0) => "ALL ZEROS (data lost)".to_owned(),
+        Ok(_) => "DIFFERENT".to_owned(),
+        Err(e) => format!("read failed: {}", errno_name(&e)),
+    };
+    format!(
+        "compressed={} size={} blocks={} content={content}",
+        meta.st_flags() & libc::UF_COMPRESSED != 0,
+        meta.len(),
+        meta.blocks(),
+    )
+}
+
+struct Probe {
+    dir: PathBuf,
+    data: Vec<u8>,
+}
+
+fn line(label: &str, value: impl Display) {
+    println!("  {label:<52} {value}");
+}
+
+impl Probe {
+    fn section(&self, title: &str, f: impl FnOnce(&Self) -> io::Result<()>) {
+        println!("\n## {title}");
+        if let Err(e) = f(self) {
+            line("PROBE STOPPED EARLY", errno_name(&e));
+        }
+    }
+
+    fn file(&self, name: &str) -> io::Result<PathBuf> {
+        let path = self.dir.join(name);
+        fs::write(&path, &self.data)?;
+        Ok(path)
+    }
+
+    fn compressed_file(&self, name: &str) -> io::Result<PathBuf> {
+        let path = self.dir.join(name);
+        write_compressed(&path, &self.data)?;
+        Ok(path)
+    }
+
+    fn payload_control(&self) -> io::Result<()> {
+        let path = self.compressed_file("control")?;
+        line("new file + fchflags", describe(&path, &self.data));
+        Ok(())
+    }
+
+    fn gen_count(&self) -> io::Result<()> {
+        let path = self.file("gen")?;
+        let f = open_rw(&path)?;
+        let mut last = gen_count(&f);
+        line("initial", show(&last));
+        let mut step = |label: &str, r: io::Result<()>| {
+            let now = gen_count(&f);
+            let change = match (&last, &now) {
+                (Ok(a), Ok(b)) => format!("{a} -> {b} ({:+})", i64::from(*b) - i64::from(*a)),
+                _ => show(&now),
+            };
+            line(label, format!("{change} [op: {}]", show_ok(&r)));
+            last = now;
+        };
+        step("no-op", Ok(()));
+        step("same-size write", f.write_all_at(b"x", 0));
+        step("two writes", {
+            f.write_all_at(b"y", 0)
+                .and_then(|()| f.write_all_at(b"z", 9))
+        });
+        step("same write through another fd", {
+            open_rw(&path).and_then(|f| f.write_all_at(b"x", 0))
+        });
+        step("fsync", sync(&f, None));
+        step("resource fork, one call", set_xattr(&f, RSRC, &[1; 300], 0));
+        step("resource fork, second call", {
+            set_xattr(&f, RSRC, &[1; 300], 300)
+        });
+        step(
+            "resource fork, 1MiB call",
+            set_xattr(&f, RSRC, &vec![1; 1 << 20], 0),
+        );
+        step("decmpfs xattr", set_xattr(&f, DECMPFS, &[1; 100], 0));
+        step(
+            "unrelated xattr",
+            set_xattr(&f, c"applesauce.probe", b"x", 0),
+        );
+        step("remove decmpfs xattr", remove_xattr(&f, DECMPFS));
+        step("remove resource fork", remove_xattr(&f, RSRC));
+        step("fchmod", {
+            fs::metadata(&path).and_then(|m| f.set_permissions(m.permissions()))
+        });
+        step("set mtime", f.set_modified(UNIX_EPOCH));
+        let moved = self.dir.join("gen-moved");
+        step("rename", fs::rename(&path, &moved));
+        let other = self.file("gen-other")?;
+        step("RENAME_SWAP", rename_swap(&moved, &other));
+        let map = Mapping::new(&f, LEN, libc::PROT_READ)?;
+        step("mapped read-only", Ok(()));
+        drop(map);
+        step("unmapped", Ok(()));
+        let map = Mapping::new(&f, LEN, libc::PROT_READ | libc::PROT_WRITE)?;
+        step("mapped writable (expect 0)", Ok(()));
+        map.poke(b'q');
+        step("written through mapping", Ok(()));
+        drop(map);
+        step("unmapped", Ok(()));
+        step("fsync after unmap", sync(&f, None));
+        Ok(())
+    }
+
+    fn make_compressed_basic(&self) -> io::Result<()> {
+        for (label, len, write) in [
+            ("resource fork, O_RDWR fd", LEN, true),
+            ("resource fork, O_RDONLY fd", LEN, false),
+            ("inline xattr, O_RDWR fd", 2000, true),
+        ] {
+            let data = &self.data[..len];
+            let path = self.dir.join("basic");
+            let _ = fs::remove_file(&path);
+            fs::write(&path, data)?;
+            let f = OpenOptions::new().read(true).write(write).open(&path)?;
+            prepare(&f, data)?;
+            sync(&f, None)?;
+            f.set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000))?;
+            let before = f.metadata()?;
+            let gen = gen_count(&f);
+            // Still worth calling without a gencount, to see whether it's recognized
+            let r = make_compressed(&f, *gen.as_ref().unwrap_or(&1));
+            line(label, format!("{} [gen {}]", show_ok(&r), show(&gen)));
+            line("  result", describe(&path, data));
+            let after = fs::metadata(&path)?;
+            line("  same inode", before.ino() == after.ino());
+            line("  mtime kept", before.modified()? == after.modified()?);
+            line("  gen after", show(&gen_count(&f)));
+            line(
+                "  same fd reads",
+                show(&read_all(&f, len).map(|d| if d == data { "INTACT" } else { "DIFFERENT" })),
+            );
+            if r.is_ok() && write {
+                line(
+                    "  write through our old fd",
+                    show_ok(&f.write_all_at(b"!", 0)),
+                );
+                line("  after that write", describe(&path, data));
+                line(
+                    "  second call",
+                    show_ok(&make_compressed(&f, gen_count(&f)?)),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Prepare a file, let `interfere` do something, and then try to commit
+    ///
+    /// The generation count is read before `interfere` runs.
+    fn commit_after<T>(
+        &self,
+        label: &str,
+        interfere: impl FnOnce(&Path, &File) -> io::Result<T>,
+    ) -> io::Result<()> {
+        let path = self.dir.join("commit");
+        let _ = fs::remove_file(&path);
+        fs::write(&path, &self.data)?;
+        let f = open_rw(&path)?;
+        prepare(&f, &self.data)?;
+        sync(&f, None)?;
+        let gen = gen_count(&f).unwrap_or(1);
+        let held = interfere(&path, &f)?;
+        let r = make_compressed(&f, gen);
+        line(label, show_ok(&r));
+        line("  result", describe(&path, &self.data));
+        drop(held);
+        Ok(())
+    }
+
+    fn make_compressed_conflicts(&self) -> io::Result<()> {
+        self.commit_after("nothing (control)", |_, _| Ok(()))?;
+        self.commit_after("stale gencount (expect ESTALE)", |_, f| {
+            // Write back the same byte, so content=INTACT still means nothing was lost
+            f.write_all_at(&self.data[..1], 0)
+        })?;
+        self.commit_after("write by another fd, closed (expect ESTALE)", |p, _| {
+            open_rw(p)?.write_all_at(&self.data[..1], 0)
+        })?;
+        self.commit_after("open O_RDONLY elsewhere (expect EBUSY)", |p, _| {
+            File::open(p)
+        })?;
+        self.commit_after("open O_RDWR elsewhere (expect EBUSY)", |p, _| open_rw(p))?;
+        self.commit_after("dup of our fd", |_, f| f.try_clone())?;
+        self.commit_after("mapped read-only, fd closed (expect EBUSY)", |p, _| {
+            Mapping::new(&File::open(p)?, LEN, libc::PROT_READ)
+        })?;
+        self.commit_after("mapped writable, fd closed (expect EBUSY)", |p, _| {
+            Mapping::new(&open_rw(p)?, LEN, libc::PROT_READ | libc::PROT_WRITE)
+        })?;
+        self.commit_after("another file renamed over path (expect INTACT)", |p, _| {
+            let new = self.file("replacement")?;
+            fs::rename(new, p)
+        })?;
+        self.commit_after("UF_IMMUTABLE set (expect EINVAL)", |p, f| {
+            fchflags(f, libc::UF_IMMUTABLE)?;
+            Ok(Unflag(p.to_owned()))
+        })?;
+        self.commit_after("no decmpfs xattr", |_, f| remove_xattr(f, DECMPFS))?;
+        self.commit_after("garbage decmpfs xattr", |_, f| {
+            set_xattr(f, DECMPFS, &[1; 100], 0)
+        })?;
+        Ok(())
+    }
+
+    fn links_and_clones(&self) -> io::Result<()> {
+        let link = self.dir.join("commit-link");
+        self.commit_after("hard linked file", |p, _| fs::hard_link(p, &link))?;
+        line("  through the other link", describe(&link, &self.data));
+
+        let source = self.file("clone-source")?;
+        let clone = self.dir.join("clone");
+        let (from, to) = (cstr(&source), cstr(&clone));
+        // SAFETY: both are valid, null terminated strings
+        let r = check(unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), 0) });
+        line("clonefile", show_ok(&r));
+        if r.is_ok() {
+            let f = open_rw(&clone)?;
+            prepare(&f, &self.data)?;
+            let gen = gen_count(&f).unwrap_or(1);
+            line("compress the clone", show_ok(&make_compressed(&f, gen)));
+            line("  clone", describe(&clone, &self.data));
+            line("  source", describe(&source, &self.data));
+        }
+        Ok(())
+    }
+
+    fn running_executable(&self) -> io::Result<()> {
+        let exe = env::current_exe()?;
+        let data = fs::read(&exe)?;
+        let path = self.dir.join("running");
+        fs::copy(&exe, &path)?;
+        let mut child = Command::new(&path)
+            .arg("--wait")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        // Wait for it to actually be running
+        let mut ready = [0];
+        child.stdout.take().unwrap().read_exact(&mut ready)?;
+        // Opening for write may fail with ETXTBSY
+        line(
+            "open O_RDWR while running",
+            show_ok(&open_rw(&path).map(drop)),
+        );
+        let f = File::open(&path)?;
+        line(
+            "FD_ONLY_OPEN_ONCE while running",
+            show_ok(&only_open_once(&f)),
+        );
+        match prepare(&f, &data) {
+            Ok(()) => {
+                let gen = gen_count(&f).unwrap_or(1);
+                let r = make_compressed(&f, gen);
+                line("compress while running (hope EBUSY)", show_ok(&r));
+                if r.is_err() {
+                    unprepare(&f);
+                }
+            }
+            Err(e) => line("writing xattrs while running", errno_name(&e)),
+        }
+        line("  file", describe(&path, &data));
+        drop(child.stdin.take());
+        line("  running process exit", child.wait()?);
+        let again = Command::new(&path)
+            .arg("--wait")
+            .stdin(Stdio::null())
+            .output();
+        line("  running it again", show(&again.map(|o| o.status)));
+        Ok(())
+    }
+
+    fn cas_flags(&self) -> io::Result<()> {
+        let path = self.file("cas")?;
+        let f = open_rw(&path)?;
+        let flags = f.metadata()?.st_flags();
+        let on = flags | libc::UF_COMPRESSED;
+        line(
+            "without xattr (expect EPERM)",
+            show_ok(&cas_flags(&f, flags, on)),
+        );
+        line("  result", describe(&path, &self.data));
+        line("fchflags without xattr", show_ok(&fchflags(&f, on)));
+        line("  result", describe(&path, &self.data));
+        prepare(&f, &self.data)?;
+        line(
+            "wrong expected flags",
+            show_ok(&cas_flags(&f, flags | libc::UF_HIDDEN, on)),
+        );
+        f.set_modified(UNIX_EPOCH)?;
+        line("in place, valid xattr", show_ok(&cas_flags(&f, flags, on)));
+        line("  result", describe(&path, &self.data));
+        line("  mtime kept", f.metadata()?.modified()? == UNIX_EPOCH);
+
+        let path = self.file("cas-busy")?;
+        let f = open_rw(&path)?;
+        prepare(&f, &self.data)?;
+        let other = open_rw(&path)?;
+        let flags = f.metadata()?.st_flags();
+        line(
+            "in place, open elsewhere O_RDWR",
+            show_ok(&cas_flags(&f, flags, flags | libc::UF_COMPRESSED)),
+        );
+        line(
+            "  write through the other fd",
+            show_ok(&other.write_all_at(b"!", 0)),
+        );
+        line("  result", describe(&path, &self.data));
+
+        let path = self.file("fchflags")?;
+        let f = open_rw(&path)?;
+        prepare(&f, &self.data)?;
+        line("fchflags in place, valid xattr", show_ok(&fchflags(&f, on)));
+        line("  result", describe(&path, &self.data));
+        Ok(())
+    }
+
+    fn open_once(&self) -> io::Result<()> {
+        let path = self.file("once")?;
+        let f = File::open(&path)?;
+        line("one fd (expect ok)", show_ok(&only_open_once(&f)));
+        let other = File::open(&path)?;
+        line("two fds (expect EBUSY)", show_ok(&only_open_once(&f)));
+        let map = Mapping::new(&other, LEN, libc::PROT_READ)?;
+        drop(other);
+        line(
+            "one fd + mapping (expect EBUSY)",
+            show_ok(&only_open_once(&f)),
+        );
+        drop(map);
+        line("back to one fd (expect ok)", show_ok(&only_open_once(&f)));
+        prepare(&f, &self.data)?;
+        line(
+            "after writing the resource fork (expect ok)",
+            show_ok(&only_open_once(&f)),
+        );
+        Ok(())
+    }
+
+    /// In-place decompression by the kernel: issue 274
+    fn kernel_decompress(&self) -> io::Result<()> {
+        let path = self.compressed_file("decompress")?;
+        let link = self.dir.join("decompress-link");
+        fs::hard_link(&path, &link)?;
+        let set = File::open(&path)?;
+        set.set_modified(UNIX_EPOCH)?;
+        drop(set);
+        let before = fs::metadata(&path)?;
+        line("before", describe(&path, &self.data));
+        line("open O_RDWR", show_ok(&open_rw(&path).map(drop)));
+        let after = fs::metadata(&path)?;
+        line("after", describe(&path, &self.data));
+        line("  other hard link", describe(&link, &self.data));
+        line("  same inode", before.ino() == after.ino());
+        line("  mtime kept", before.modified()? == after.modified()?);
+        Ok(())
+    }
+
+    fn sync_cost(&self) -> io::Result<()> {
+        const COUNT: u32 = 40;
+        for (label, cmd) in [
+            ("none", None),
+            ("fsync", Some(None)),
+            ("F_BARRIERFSYNC", Some(Some(F_BARRIERFSYNC))),
+            ("F_FULLFSYNC", Some(Some(libc::F_FULLFSYNC))),
+        ] {
+            let mut result = Ok(());
+            let start = Instant::now();
+            for i in 0..COUNT {
+                let f = File::create(self.dir.join(format!("sync-{i}")))?;
+                f.write_all_at(&self.data, 0)?;
+                if let Some(cmd) = cmd {
+                    result = result.and(sync(&f, cmd));
+                }
+            }
+            line(
+                label,
+                format!(
+                    "{:?} per {LEN} byte file [{}]",
+                    start.elapsed() / COUNT,
+                    show_ok(&result)
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    fn stress(&self, duration: Duration) -> io::Result<()> {
+        println!("  One thread writes the file, and checks that its write survived, while another");
+        println!(
+            "  compresses it. Any LOST write is a write that applesauce would have destroyed."
+        );
+        println!("  The rename strategy is the control: it is expected to lose writes.");
+        let strategies: [(&str, Strategy); 4] = [
+            ("verify + rename (today, with --verify)", by_rename),
+            ("F_MAKECOMPRESSED", by_make_compressed),
+            ("open-once + gencount + CAS flags", by_cas),
+            ("RENAME_SWAP, check, swap back", by_swap),
+        ];
+        for (name, strategy) in strategies {
+            println!("\n  ### {name}");
+            let path = self.file("stress")?;
+            let stop = AtomicBool::new(false);
+            let (outcomes, report) = thread::scope(|s| {
+                let writer = s.spawn(|| stress_writer(&path, &stop));
+                let mut outcomes = BTreeMap::<String, u32>::new();
+                let start = Instant::now();
+                while start.elapsed() < duration {
+                    let outcome = match strategy(&path) {
+                        Ok(outcome) => outcome.to_owned(),
+                        Err(e) => format!("error: {}", errno_name(&e)),
+                    };
+                    *outcomes.entry(outcome).or_default() += 1;
+                }
+                stop.store(true, Ordering::Relaxed);
+                (outcomes, writer.join().unwrap())
+            });
+            line("compression attempts", format!("{outcomes:?}"));
+            line("writes", report.writes);
+            line("LOST writes", report.lost);
+            line("temporarily missing writes", report.transient);
+            line("writer errors", format!("{:?}", report.errors));
+            // The writer only touches the first 8 bytes
+            let end = fs::read(&path)?;
+            line(
+                "rest of the file intact",
+                end.len() == LEN && end[8..] == self.data[8..],
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Clear flags on drop, so that the file can be deleted
+struct Unflag(PathBuf);
+
+impl Drop for Unflag {
+    fn drop(&mut self) {
+        let path = cstr(&self.0);
+        // SAFETY: path is a valid, null terminated string
+        unsafe { libc::chflags(path.as_ptr(), 0) };
+    }
+}
+
+fn write_compressed(path: &Path, data: &[u8]) -> io::Result<()> {
+    let _ = fs::remove_file(path);
+    let f = File::create(path)?;
+    prepare(&f, data)?;
+    fchflags(&f, f.metadata()?.st_flags() | libc::UF_COMPRESSED)
+}
+
+#[derive(Default)]
+struct WriterReport {
+    writes: u64,
+    lost: u64,
+    transient: u64,
+    errors: BTreeMap<String, u32>,
+}
+
+fn stress_writer(path: &Path, stop: &AtomicBool) -> WriterReport {
+    let mut report = WriterReport::default();
+    let mut rng = 0x2545_F491u32;
+    let mut seq = 0u64;
+    let survived = |seq: u64| {
+        let mut buf = [0; 8];
+        File::open(path)
+            .and_then(|f| f.read_exact_at(&mut buf, 0))
+            .is_ok_and(|()| u64::from_le_bytes(buf) == seq)
+    };
+    while !stop.load(Ordering::Relaxed) {
+        seq += 1;
+        if let Err(e) = open_rw(path).and_then(|f| f.write_all_at(&seq.to_le_bytes(), 0)) {
+            *report.errors.entry(errno_name(&e)).or_default() += 1;
+            continue;
+        }
+        report.writes += 1;
+
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        // Mostly quick writes, but sometimes leave enough time for a compression to succeed
+        thread::sleep(if rng.is_multiple_of(8) {
+            Duration::from_millis(20)
+        } else {
+            Duration::from_micros(u64::from(rng % 300))
+        });
+
+        if !survived(seq) {
+            // Swapping back takes a moment: only count it as lost if it doesn't come back
+            let came_back = (0..20).any(|_| {
+                thread::sleep(Duration::from_millis(10));
+                survived(seq)
+            });
+            if came_back {
+                report.transient += 1;
+            } else {
+                report.lost += 1;
+            }
+        }
+    }
+    report
+}
+
+type Strategy = fn(&Path) -> io::Result<&'static str>;
+
+fn by_rename(path: &Path) -> io::Result<&'static str> {
+    let f = File::open(path)?;
+    let data = read_all(&f, LEN)?;
+    let tmp = path.with_extension("tmp");
+    write_compressed(&tmp, &data)?;
+    if read_all(&f, LEN)? != data {
+        return Ok("changed (verify)");
+    }
+    fs::rename(&tmp, path)?;
+    Ok("compressed")
+}
+
+/// Do everything up to the commit, returns the gencount to use, or None if the file changed
+fn prepare_and_verify(f: &File) -> io::Result<Option<u32>> {
+    let data = read_all(f, LEN)?;
+    prepare(f, &data)?;
+    sync(f, None)?;
+    // Changes before here are caught by verification, changes after by the gencount
+    let gen = gen_count(f)?;
+    Ok((gen != 0 && read_all(f, LEN)? == data).then_some(gen))
+}
+
+fn by_make_compressed(path: &Path) -> io::Result<&'static str> {
+    let f = open_rw(path)?;
+    let r = match prepare_and_verify(&f) {
+        Ok(Some(gen)) => make_compressed(&f, gen).map(|()| "compressed"),
+        Ok(None) => {
+            unprepare(&f);
+            return Ok("changed (verify)");
+        }
+        Err(e) => Err(e),
+    };
+    if r.is_err() {
+        unprepare(&f);
+    }
+    r
+}
+
+fn by_cas(path: &Path) -> io::Result<&'static str> {
+    let f = open_rw(path)?;
+    let r = (|| {
+        let Some(gen) = prepare_and_verify(&f)? else {
+            return Ok("changed (verify)");
+        };
+        let flags = f.metadata()?.st_flags();
+        only_open_once(&f)?;
+        if gen_count(&f)? != gen {
+            return Ok("changed (gencount)");
+        }
+        cas_flags(&f, flags, flags | libc::UF_COMPRESSED)?;
+        Ok("compressed")
+    })();
+    if !matches!(r, Ok("compressed")) {
+        unprepare(&f);
+    }
+    r
+}
+
+fn by_swap(path: &Path) -> io::Result<&'static str> {
+    let f = File::open(path)?;
+    let data = read_all(&f, LEN)?;
+    let tmp = path.with_extension("tmp");
+    write_compressed(&tmp, &data)?;
+    rename_swap(&tmp, path)?;
+    // The original is now at the temp path, where nobody else will open it. If nobody still has it
+    // open, it can't change any more, so this comparison is final.
+    let result = if fs::metadata(&tmp)?.ino() != f.metadata()?.ino() {
+        "swapped back (replaced)"
+    } else if only_open_once(&f).is_err() {
+        "swapped back (open elsewhere)"
+    } else if read_all(&f, LEN)? != data {
+        "swapped back (changed)"
+    } else {
+        fs::remove_file(&tmp)?;
+        return Ok("compressed");
+    };
+    rename_swap(&tmp, path)?;
+    Ok(result)
+}
+
+fn print_environment(dir: &Path) -> io::Result<()> {
+    let sw_vers = Command::new("sw_vers").output()?;
+    let uname = Command::new("uname").arg("-a").output()?;
+    for text in [sw_vers.stdout, uname.stdout] {
+        for l in String::from_utf8_lossy(&text).lines() {
+            println!("  {l}");
+        }
+    }
+    // SAFETY: statfs is plain old data
+    let mut fs_info: libc::statfs = unsafe { mem::zeroed() };
+    // SAFETY: fd and the out pointer are valid
+    check(unsafe { libc::fstatfs(File::open(dir)?.as_raw_fd(), &mut fs_info) })?;
+    // SAFETY: the kernel null terminates this field
+    let fs_type = unsafe { CStr::from_ptr(fs_info.f_fstypename.as_ptr()) };
+    line("filesystem", fs_type.to_string_lossy());
+    // SAFETY: always safe to call
+    line("euid", unsafe { libc::geteuid() });
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--wait") {
+        // Used by `running_executable`: stay alive until stdin is closed
+        io::stdout().write_all(b"r")?;
+        io::stdout().flush()?;
+        io::stdin().read_to_end(&mut Vec::new())?;
+        return Ok(());
+    }
+    let parent = args.first().map_or_else(env::temp_dir, PathBuf::from);
+    let seconds = args
+        .get(1)
+        .and_then(|a| a.to_str()?.parse().ok())
+        .unwrap_or(10);
+
+    let dir = tempfile::Builder::new()
+        .prefix("applesauce-probe")
+        .tempdir_in(parent)?;
+    println!("# In-place compression probe");
+    print_environment(dir.path())?;
+
+    let p = Probe {
+        dir: dir.path().to_owned(),
+        data: pattern(LEN),
+    };
+    p.section("Payload control (everything below relies on this)", |p| {
+        p.payload_control()
+    });
+    p.section("ATTR_CMN_GEN_COUNT", Probe::gen_count);
+    p.section("F_MAKECOMPRESSED", Probe::make_compressed_basic);
+    p.section(
+        "F_MAKECOMPRESSED after interference",
+        Probe::make_compressed_conflicts,
+    );
+    p.section("Hard links and clones", Probe::links_and_clones);
+    p.section("Running executable", Probe::running_executable);
+    p.section("FSIOC_CAS_BSDFLAGS and fchflags", Probe::cas_flags);
+    p.section("FSIOC_FD_ONLY_OPEN_ONCE", Probe::open_once);
+    p.section(
+        "Kernel in-place decompression (open for write)",
+        Probe::kernel_decompress,
+    );
+    p.section("Sync cost", Probe::sync_cost);
+    p.section("Concurrent writer stress test", |p| {
+        p.stress(Duration::from_secs(seconds))
+    });
+    Ok(())
+}
