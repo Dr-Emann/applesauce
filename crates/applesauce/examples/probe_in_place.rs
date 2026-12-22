@@ -37,6 +37,7 @@ const DECMPFS: &CStr = c"com.apple.decmpfs";
 const RSRC: &CStr = c"com.apple.ResourceFork";
 const BLOCK: usize = 64 * 1024;
 const LEN: usize = 200_000;
+const PAIRS: usize = 3;
 
 extern "C" {
     fn ffsctl(
@@ -230,6 +231,11 @@ impl Mapping {
     fn poke(&self, byte: u8) {
         // SAFETY: only called on writable mappings, which are at least one byte long
         unsafe { self.0.cast::<u8>().write_volatile(byte) }
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        // SAFETY: this is a valid mapping of this length
+        check(unsafe { libc::msync(self.0, self.1, libc::MS_SYNC) })
     }
 }
 
@@ -514,6 +520,77 @@ impl Probe {
         Ok(())
     }
 
+    /// What another process sees if it has the file open or mapped while we commit
+    fn held_across_commit(&self) -> io::Result<()> {
+        let setup = |name: &str| -> io::Result<(PathBuf, File)> {
+            let path = self.file(name)?;
+            let f = File::open(&path)?;
+            prepare(&f, &self.data)?;
+            Ok((path, f))
+        };
+        let commit = |f: &File| make_compressed(f, gen_count(f)?);
+        let mut changed = self.data.clone();
+        changed[0] = b'!';
+
+        let (path, f) = setup("held-fd")?;
+        let other = open_rw(&path)?;
+        line("held O_RDWR fd: commit", show_ok(&commit(&f)));
+        line("  read through it", {
+            let r = read_all(&other, LEN);
+            show(&r.map(|d| {
+                if d == self.data {
+                    "INTACT"
+                } else {
+                    "DIFFERENT"
+                }
+            }))
+        });
+        let r = other.write_all_at(b"!", 0);
+        line("  write through it", show_ok(&r));
+        let expected = if r.is_ok() { &changed } else { &self.data };
+        line(
+            "  file (INTACT = nothing silently lost)",
+            describe(&path, expected),
+        );
+        line(
+            "  someone else opens it O_RDWR",
+            show_ok(&open_rw(&path).map(drop)),
+        );
+        line(
+            "  write through held fd now",
+            show_ok(&other.write_all_at(b"!", 0)),
+        );
+        line("  file", describe(&path, &changed));
+
+        for touch_first in [false, true] {
+            let (path, f) = setup("held-map")?;
+            let map = Mapping::new(&open_rw(&path)?, LEN, libc::PROT_READ | libc::PROT_WRITE)?;
+            if touch_first {
+                map.poke(self.data[0]);
+            }
+            let gen = show(&gen_count(&f));
+            // The gencount reads as 0 while mapped, so find the real one by trying a few
+            let r = (0..16)
+                .map(|gen| make_compressed(&f, gen))
+                .find(|r| !matches!(r, Err(e) if e.raw_os_error() == Some(libc::ESTALE)))
+                .unwrap_or_else(|| Err(io::Error::from_raw_os_error(libc::ESTALE)));
+            line(
+                &format!("mapped writable, dirtied first={touch_first}: commit"),
+                format!("{} [gen reads {gen}]", show_ok(&r)),
+            );
+            let committed = describe(&path, &self.data);
+            line("  file", committed);
+            map.poke(b'!');
+            line("  msync after writing", show_ok(&map.sync()));
+            drop(map);
+            line(
+                "  file (INTACT = mapped write kept)",
+                describe(&path, &changed),
+            );
+        }
+        Ok(())
+    }
+
     fn links_and_clones(&self) -> io::Result<()> {
         let link = self.dir.join("commit-link");
         self.commit_after("hard linked file", |p, _| fs::hard_link(p, &link))?;
@@ -697,46 +774,63 @@ impl Probe {
     }
 
     fn stress(&self, duration: Duration) -> io::Result<()> {
-        println!("  One thread writes the file, and checks that its write survived, while another");
         println!(
-            "  compresses it. Any LOST write is a write that applesauce would have destroyed."
+            "  {PAIRS} pairs of threads: one writes a file, and checks that its write survived,"
         );
+        println!("  while the other compresses it. Any LOST write was destroyed by compressing.");
         println!("  The rename strategy is the control: it is expected to lose writes.");
-        let strategies: [(&str, Strategy); 4] = [
+        let strategies: [(&str, Strategy); 5] = [
             ("verify + rename (today, with --verify)", by_rename),
             ("F_MAKECOMPRESSED", by_make_compressed),
+            ("open-once, then F_MAKECOMPRESSED", by_open_once),
             ("open-once + gencount + CAS flags", by_cas),
             ("RENAME_SWAP, check, swap back", by_swap),
         ];
         for (name, strategy) in strategies {
             println!("\n  ### {name}");
-            let path = self.file("stress")?;
+            let paths = (0..PAIRS)
+                .map(|i| self.file(&format!("stress-{i}")))
+                .collect::<io::Result<Vec<_>>>()?;
             let stop = AtomicBool::new(false);
-            let (outcomes, report) = thread::scope(|s| {
-                let writer = s.spawn(|| stress_writer(&path, &stop));
-                let mut outcomes = BTreeMap::<String, u32>::new();
-                let start = Instant::now();
-                while start.elapsed() < duration {
-                    let outcome = match strategy(&path) {
-                        Ok(outcome) => outcome.to_owned(),
-                        Err(e) => format!("error: {}", errno_name(&e)),
-                    };
-                    *outcomes.entry(outcome).or_default() += 1;
-                }
+            let mut outcomes = Counts::new();
+            let mut report = WriterReport::default();
+            thread::scope(|s| {
+                let pairs: Vec<_> = paths
+                    .iter()
+                    .map(|path| {
+                        (
+                            s.spawn(|| stress_writer(path, &stop)),
+                            s.spawn(|| stress_compressor(path, strategy, &stop)),
+                        )
+                    })
+                    .collect();
+                thread::sleep(duration);
                 stop.store(true, Ordering::Relaxed);
-                (outcomes, writer.join().unwrap())
+                for (writer, compressor) in pairs {
+                    let r = writer.join().unwrap();
+                    report.writes += r.writes;
+                    merge(&mut report.lost, r.lost);
+                    merge(&mut report.transient, r.transient);
+                    merge(&mut report.errors, r.errors);
+                    merge(&mut outcomes, compressor.join().unwrap());
+                }
             });
             line("compression attempts", format!("{outcomes:?}"));
-            line("writes", report.writes);
-            line("LOST writes", report.lost);
-            line("temporarily missing writes", report.transient);
+            line("successful writes", report.writes);
+            line(
+                "LOST writes",
+                format!("{} {:?}", report.lost.values().sum::<u32>(), report.lost),
+            );
+            line(
+                "temporarily missing writes",
+                format!("{:?}", report.transient),
+            );
             line("writer errors", format!("{:?}", report.errors));
             // The writer only touches the first 8 bytes
-            let end = fs::read(&path)?;
-            line(
-                "rest of the file intact",
-                end.len() == LEN && end[8..] == self.data[8..],
-            );
+            let intact = paths.iter().all(|path| {
+                fs::read(path).is_ok_and(|end| end.len() == LEN && end[8..] == self.data[8..])
+            });
+            line("rest of the files intact", intact);
         }
         Ok(())
     }
@@ -760,28 +854,66 @@ fn write_compressed(path: &Path, data: &[u8]) -> io::Result<()> {
     fchflags(&f, f.metadata()?.st_flags() | libc::UF_COMPRESSED)
 }
 
+type Counts = BTreeMap<String, u32>;
+
+fn merge(into: &mut Counts, from: Counts) {
+    for (k, v) in from {
+        *into.entry(k).or_default() += v;
+    }
+}
+
 #[derive(Default)]
 struct WriterReport {
     writes: u64,
-    lost: u64,
-    transient: u64,
-    errors: BTreeMap<String, u32>,
+    lost: Counts,
+    transient: Counts,
+    errors: Counts,
+}
+
+fn stress_compressor(path: &Path, strategy: Strategy, stop: &AtomicBool) -> Counts {
+    let mut outcomes = Counts::new();
+    while !stop.load(Ordering::Relaxed) {
+        // Like applesauce, leave compressed files alone. In particular, never open one for
+        // writing: that makes the kernel decompress it, which is a race of its own.
+        if fs::metadata(path).is_ok_and(|m| m.st_flags() & libc::UF_COMPRESSED != 0) {
+            thread::sleep(Duration::from_micros(50));
+            continue;
+        }
+        let outcome = match strategy(path) {
+            Ok(outcome) => outcome.to_owned(),
+            Err(e) => format!("error: {}", errno_name(&e)),
+        };
+        *outcomes.entry(outcome).or_default() += 1;
+    }
+    outcomes
 }
 
 fn stress_writer(path: &Path, stop: &AtomicBool) -> WriterReport {
     let mut report = WriterReport::default();
     let mut rng = 0x2545_F491u32;
     let mut seq = 0u64;
-    let survived = |seq: u64| {
+    // Ok if the last write is there, otherwise what we saw instead
+    let check_survived = |seq: u64| {
         let mut buf = [0; 8];
-        File::open(path)
-            .and_then(|f| f.read_exact_at(&mut buf, 0))
-            .is_ok_and(|()| u64::from_le_bytes(buf) == seq)
+        let f = File::open(path).map_err(|e| format!("open: {}", errno_name(&e)))?;
+        f.read_exact_at(&mut buf, 0)
+            .map_err(|e| format!("read: {}", errno_name(&e)))?;
+        match u64::from_le_bytes(buf) {
+            found if found == seq => Ok(()),
+            found if found < seq => Err("older write".to_owned()),
+            _ => Err("garbage".to_owned()),
+        }
     };
     while !stop.load(Ordering::Relaxed) {
         seq += 1;
-        if let Err(e) = open_rw(path).and_then(|f| f.write_all_at(&seq.to_le_bytes(), 0)) {
-            *report.errors.entry(errno_name(&e)).or_default() += 1;
+        let written = match open_rw(path) {
+            Ok(f) => f
+                .write_all_at(&seq.to_le_bytes(), 0)
+                .map_err(|e| format!("write: {}", errno_name(&e))),
+            Err(e) => Err(format!("open: {}", errno_name(&e))),
+        };
+        if let Err(e) = written {
+            *report.errors.entry(e).or_default() += 1;
             continue;
         }
         report.writes += 1;
@@ -790,23 +922,27 @@ fn stress_writer(path: &Path, stop: &AtomicBool) -> WriterReport {
         rng ^= rng >> 17;
         rng ^= rng << 5;
         // Mostly quick writes, but sometimes leave enough time for a compression to succeed
-        thread::sleep(if rng.is_multiple_of(8) {
-            Duration::from_millis(20)
+        thread::sleep(if rng.is_multiple_of(4) {
+            Duration::from_millis(5)
         } else {
             Duration::from_micros(u64::from(rng % 300))
         });
 
-        if !survived(seq) {
+        if let Err(first) = check_survived(seq) {
             // Swapping back takes a moment: only count it as lost if it doesn't come back
-            let came_back = (0..20).any(|_| {
-                thread::sleep(Duration::from_millis(10));
-                survived(seq)
-            });
-            if came_back {
-                report.transient += 1;
-            } else {
-                report.lost += 1;
+            let mut last = Err(first.clone());
+            for _ in 0..20 {
+                thread::sleep(Duration::from_millis(5));
+                last = check_survived(seq);
+                if last.is_ok() {
+                    break;
+                }
             }
+            let (counts, what) = match last {
+                Ok(()) => (&mut report.transient, first),
+                Err(last) => (&mut report.lost, last),
+            };
+            *counts.entry(what).or_default() += 1;
         }
     }
     report
@@ -837,39 +973,40 @@ fn prepare_and_verify(f: &File) -> io::Result<Option<u32>> {
 }
 
 fn by_make_compressed(path: &Path) -> io::Result<&'static str> {
-    let f = open_rw(path)?;
-    let r = match prepare_and_verify(&f) {
-        Ok(Some(gen)) => make_compressed(&f, gen).map(|()| "compressed"),
-        Ok(None) => {
-            unprepare(&f);
-            return Ok("changed (verify)");
-        }
-        Err(e) => Err(e),
-    };
-    if r.is_err() {
+    commit_in_place(path, make_compressed)
+}
+
+fn by_open_once(path: &Path) -> io::Result<&'static str> {
+    commit_in_place(path, |f, gen| {
+        only_open_once(f)?;
+        make_compressed(f, gen)
+    })
+}
+
+fn commit_in_place(
+    path: &Path,
+    commit: impl FnOnce(&File, u32) -> io::Result<()>,
+) -> io::Result<&'static str> {
+    let f = File::open(path)?;
+    let r = prepare_and_verify(&f).and_then(|gen| match gen {
+        Some(gen) => commit(&f, gen).map(|()| "compressed"),
+        None => Ok("changed (verify)"),
+    });
+    if !matches!(r, Ok("compressed")) {
         unprepare(&f);
     }
     r
 }
 
 fn by_cas(path: &Path) -> io::Result<&'static str> {
-    let f = open_rw(path)?;
-    let r = (|| {
-        let Some(gen) = prepare_and_verify(&f)? else {
-            return Ok("changed (verify)");
-        };
+    commit_in_place(path, |f, gen| {
         let flags = f.metadata()?.st_flags();
-        only_open_once(&f)?;
-        if gen_count(&f)? != gen {
-            return Ok("changed (gencount)");
+        only_open_once(f)?;
+        if gen_count(f)? != gen {
+            return Err(io::Error::from_raw_os_error(libc::ESTALE));
         }
-        cas_flags(&f, flags, flags | libc::UF_COMPRESSED)?;
-        Ok("compressed")
-    })();
-    if !matches!(r, Ok("compressed")) {
-        unprepare(&f);
-    }
-    r
+        cas_flags(f, flags, flags | libc::UF_COMPRESSED)
+    })
 }
 
 fn by_swap(path: &Path) -> io::Result<&'static str> {
@@ -927,7 +1064,7 @@ fn main() -> io::Result<()> {
     let seconds = args
         .get(1)
         .and_then(|a| a.to_str()?.parse().ok())
-        .unwrap_or(10);
+        .unwrap_or(6);
 
     let dir = tempfile::Builder::new()
         .prefix("applesauce-probe")
@@ -948,6 +1085,7 @@ fn main() -> io::Result<()> {
         "F_MAKECOMPRESSED after interference",
         Probe::make_compressed_conflicts,
     );
+    p.section("Held open across a commit", Probe::held_across_commit);
     p.section("Hard links and clones", Probe::links_and_clones);
     p.section("Running executable", Probe::running_executable);
     p.section("FSIOC_CAS_BSDFLAGS and fchflags", Probe::cas_flags);
