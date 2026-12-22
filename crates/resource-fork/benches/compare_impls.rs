@@ -9,8 +9,10 @@ const DATA_SIZE: usize = 512 * 1024;
 
 // applesauce writes one compressed block per 64 KiB of input, so write sizes vary with how well
 // the data compresses, up to about 64 KiB. `BufWriter` only coalesces writes smaller than its
-// 8 KiB default capacity, so include a size below that.
+// capacity (8 KiB by default), so include a size below that.
 const CHUNK_SIZES: [usize; 3] = [4 * 1024, 32 * 1024, 64 * 1024];
+
+const BUFFER_SIZES_KIB: [usize; 2] = [8, 128];
 
 fn criterion_benchmark(c: &mut Criterion) {
     let data = random_data();
@@ -36,17 +38,21 @@ fn criterion_benchmark(c: &mut Criterion) {
                 BatchSize::LargeInput,
             );
         });
-        g.bench_function(BenchmarkId::new("xattr_buf_writer", chunk_size), |b| {
-            b.iter_batched_ref(
-                || NamedTempFile::new().unwrap(),
-                |file| {
-                    let rsrc_file = BufWriter::new(ResourceFork::new(file.as_file()));
-                    write_chunks(rsrc_file, &data, chunk_size);
-                },
-                // Limit the number of open files
-                BatchSize::LargeInput,
-            );
-        });
+        for buffer_size in BUFFER_SIZES_KIB {
+            let name = format!("xattr_buf_writer_{buffer_size}k");
+            g.bench_function(BenchmarkId::new(name, chunk_size), |b| {
+                b.iter_batched_ref(
+                    || NamedTempFile::new().unwrap(),
+                    |file| {
+                        let rsrc_file = ResourceFork::new(file.as_file());
+                        let rsrc_file = BufWriter::with_capacity(buffer_size * 1024, rsrc_file);
+                        write_chunks(rsrc_file, &data, chunk_size);
+                    },
+                    // Limit the number of open files
+                    BatchSize::LargeInput,
+                );
+            });
+        }
     }
     g.finish();
 
