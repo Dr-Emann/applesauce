@@ -11,6 +11,8 @@ use std::sync::Arc;
 use std::{cmp, io, ptr};
 use tempfile::NamedTempFile;
 
+const BUF_WRITER_CAP: usize = 128 * 1024;
+
 pub(super) type Sender = crossbeam_channel::Sender<WorkItem>;
 
 pub(super) struct Chunk {
@@ -103,7 +105,10 @@ impl Handler {
 
         let mut writer =
             applesauce_core::writer::Writer::new(compressor_kind, uncompressed_file_size, || {
-                BufWriter::new(ResourceFork::new(tmp_file.as_file()))
+                BufWriter::with_capacity(
+                    cmp::min(uncompressed_file_size, BUF_WRITER_CAP as u64) as usize,
+                    ResourceFork::new(tmp_file.as_file()),
+                )
             })?;
 
         self.write_blocks(&item.context, &mut writer, item.blocks)?;
