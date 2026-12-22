@@ -1,42 +1,58 @@
-use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
+use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput};
 use resource_fork::ResourceFork;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::hint::black_box;
+use std::io::{BufWriter, Read, Write};
 use tempfile::NamedTempFile;
+
+const DATA_SIZE: usize = 512 * 1024;
+
+// applesauce writes one compressed block per 64 KiB of input, so write sizes vary with how well
+// the data compresses, up to about 64 KiB. `BufWriter` only coalesces writes smaller than its
+// 8 KiB default capacity, so include a size below that.
+const CHUNK_SIZES: [usize; 3] = [4 * 1024, 32 * 1024, 64 * 1024];
 
 fn criterion_benchmark(c: &mut Criterion) {
     let data = random_data();
     let mut g = c.benchmark_group("write");
-    g.throughput(criterion::Throughput::Bytes(data.len() as u64));
-    g.bench_function("rsrc_path", |b| {
-        b.iter_batched_ref(
-            || NamedTempFile::new().unwrap(),
-            |file| {
-                let mut rsrc_file = File::create(file.path().join("..namedfork/rsrc")).unwrap();
-                rsrc_file.write_all(&data).unwrap();
-                rsrc_file.flush().unwrap();
-            },
-            // Limit the number of open files
-            BatchSize::LargeInput,
-        );
-    });
-    g.bench_function("xattr", |b| {
-        b.iter_batched_ref(
-            || NamedTempFile::new().unwrap(),
-            |file| {
-                let mut rsrc_file = ResourceFork::new(file.as_file());
-                rsrc_file.write_all(&data).unwrap();
-                rsrc_file.flush().unwrap();
-            },
-            // Limit the number of open files
-            BatchSize::LargeInput,
-        );
-    });
+    g.throughput(Throughput::Bytes(data.len() as u64));
+    for chunk_size in CHUNK_SIZES {
+        g.bench_function(BenchmarkId::new("rsrc_path", chunk_size), |b| {
+            b.iter_batched_ref(
+                || NamedTempFile::new().unwrap(),
+                |file| {
+                    let rsrc_file = File::create(file.path().join("..namedfork/rsrc")).unwrap();
+                    write_chunks(rsrc_file, &data, chunk_size);
+                },
+                // Limit the number of open files
+                BatchSize::LargeInput,
+            );
+        });
+        g.bench_function(BenchmarkId::new("xattr", chunk_size), |b| {
+            b.iter_batched_ref(
+                || NamedTempFile::new().unwrap(),
+                |file| write_chunks(ResourceFork::new(file.as_file()), &data, chunk_size),
+                // Limit the number of open files
+                BatchSize::LargeInput,
+            );
+        });
+        g.bench_function(BenchmarkId::new("xattr_buf_writer", chunk_size), |b| {
+            b.iter_batched_ref(
+                || NamedTempFile::new().unwrap(),
+                |file| {
+                    let rsrc_file = BufWriter::new(ResourceFork::new(file.as_file()));
+                    write_chunks(rsrc_file, &data, chunk_size);
+                },
+                // Limit the number of open files
+                BatchSize::LargeInput,
+            );
+        });
+    }
     g.finish();
 
     let mut output_data = vec![0; data.len()];
     let mut g = c.benchmark_group("read");
-    g.throughput(criterion::Throughput::Bytes(data.len() as u64));
+    g.throughput(Throughput::Bytes(data.len() as u64));
     g.bench_function("rsrc_path", |b| {
         b.iter_batched_ref(
             || {
@@ -72,11 +88,18 @@ fn criterion_benchmark(c: &mut Criterion) {
     g.finish();
 }
 
+fn write_chunks(mut writer: impl Write, data: &[u8], chunk_size: usize) {
+    for chunk in data.chunks(chunk_size) {
+        writer.write_all(chunk).unwrap();
+    }
+    writer.flush().unwrap();
+}
+
 fn random_data() -> Vec<u8> {
-    let mut data = vec![0; 8 * 1024 * 1024];
+    let mut data = vec![0; DATA_SIZE];
     let mut rng = Xorshift32 { state: 0x193a6754 };
     rng.fill_bytes(&mut data);
-    data
+    black_box(data)
 }
 
 struct Xorshift32 {
