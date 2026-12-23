@@ -626,44 +626,56 @@ impl Probe {
     ///
     /// Each step gets its own copy of the executable, since the damage sticks to the inode.
     fn executables(&self) -> io::Result<()> {
-        type Step = fn(&Path, &[u8]) -> io::Result<()>;
-        let steps: [(&str, Step); 8] = [
-            ("nothing (control)", |_, _| Ok(())),
-            ("open O_RDWR and close", |p, _| open_rw(p).map(drop)),
-            ("write + remove unrelated xattr", |p, _| {
-                let f = File::open(p)?;
-                set_xattr(&f, c"applesauce.probe", b"x", 0)?;
-                remove_xattr(&f, c"applesauce.probe")
+        // Anything returned is kept open until the executable was run again
+        type Step = fn(&Path, &[u8]) -> io::Result<Option<File>>;
+        fn compress(f: &File, data: &[u8]) -> io::Result<()> {
+            let r = prepare(f, data).and_then(|()| make_compressed_any_gen(f));
+            if r.is_err() {
+                unprepare(f);
+            }
+            r
+        }
+        fn touch_xattrs(f: &File, data: &[u8]) -> io::Result<()> {
+            prepare(f, data)?;
+            unprepare(f);
+            Ok(())
+        }
+        let steps: [(&str, Step); 9] = [
+            ("nothing (control)", |_, _| Ok(None)),
+            ("write + remove xattrs", |p, data| {
+                touch_xattrs(&File::open(p)?, data).map(|()| None)
             }),
-            ("write + remove decmpfs xattr", |p, data| {
+            ("write + remove xattrs, fd held", |p, data| {
                 let f = File::open(p)?;
-                set_xattr(&f, DECMPFS, &payload(data).0, 0)?;
-                remove_xattr(&f, DECMPFS)
+                touch_xattrs(&f, data).map(|()| Some(f))
             }),
-            ("write + remove resource fork", |p, _| {
-                let f = File::open(p)?;
-                set_xattr(&f, RSRC, &[1; 300], 0)?;
-                remove_xattr(&f, RSRC)
+            ("open O_RDWR, write + remove xattrs", |p, data| {
+                drop(open_rw(p)?);
+                touch_xattrs(&File::open(p)?, data).map(|()| None)
             }),
-            ("F_MAKECOMPRESSED, O_RDONLY fd", |p, data| {
-                let f = File::open(p)?;
-                let r = prepare(&f, data).and_then(|()| make_compressed_any_gen(&f));
-                if r.is_err() {
-                    unprepare(&f);
-                }
-                r
+            ("open O_RDWR, fd held", |p, _| {
+                drop(open_rw(p)?);
+                File::open(p).map(Some)
             }),
-            ("CAS flags, O_RDONLY fd", |p, data| {
+            ("F_MAKECOMPRESSED", |p, data| {
+                compress(&File::open(p)?, data).map(|()| None)
+            }),
+            ("open O_RDWR, F_MAKECOMPRESSED", |p, data| {
+                drop(open_rw(p)?);
+                compress(&File::open(p)?, data).map(|()| None)
+            }),
+            ("open O_RDWR, F_MAKECOMPRESSED, fd held", |p, data| {
+                drop(open_rw(p)?);
                 let f = File::open(p)?;
-                prepare(&f, data)?;
-                let flags = f.metadata()?.st_flags();
-                cas_flags(&f, flags, flags | libc::UF_COMPRESSED)
+                // Refused on HFS+, but keep the fd open anyway
+                let _ = compress(&f, data);
+                Ok(Some(f))
             }),
             ("replaced by rename (today)", |p, data| {
                 let tmp = p.with_extension("tmp");
                 write_compressed(&tmp, data)?;
                 fs::set_permissions(&tmp, fs::metadata(p)?.permissions())?;
-                fs::rename(&tmp, p)
+                fs::rename(&tmp, p).map(|()| None)
             }),
         ];
         let exe = env::current_exe()?;
@@ -690,7 +702,10 @@ impl Probe {
                     }
                 }
                 let once = show_ok(&File::open(&path).and_then(|f| only_open_once(&f)));
-                let r = step(&path, &data);
+                let (held, r) = match step(&path, &data) {
+                    Ok(held) => (held, Ok(())),
+                    Err(e) => (None, Err(e)),
+                };
                 line(name, format!("{} [open-once before: {once}]", show_ok(&r)));
                 if let Some(mut child) = child {
                     drop(child.stdin.take());
@@ -704,6 +719,8 @@ impl Probe {
                     show(&r.map(|o| o.status))
                 };
                 line("  run again", run(&path));
+                drop(held);
+                line("  run again, after closing any fd", run(&path));
                 line("  file", describe(&path, &data));
                 // Same contents, new inode
                 let copy = path.with_extension("copy");
