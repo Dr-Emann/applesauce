@@ -9,6 +9,8 @@
 //! cargo run -p applesauce --example probe_in_place -- [DIR] [STRESS_SECONDS]
 //! ```
 //!
+//! 0 stress seconds skips the stress test.
+//!
 //! Only files inside a new temp dir in `DIR` (default: the system temp dir) are touched.
 
 use std::collections::BTreeMap;
@@ -138,6 +140,17 @@ fn gen_count(f: &File) -> io::Result<u32> {
         return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
     }
     Ok(buf[6])
+}
+
+/// `make_compressed`, for when the gencount may read as 0 because the file is mapped
+///
+/// Guesses the real one: a wrong guess fails with `ESTALE`. Only works for files that are new
+/// enough to have a low count.
+fn make_compressed_any_gen(f: &File) -> io::Result<()> {
+    (0..64)
+        .map(|gen| make_compressed(f, gen))
+        .find(|r| !matches!(r, Err(e) if e.raw_os_error() == Some(libc::ESTALE)))
+        .unwrap_or_else(|| Err(io::Error::from_raw_os_error(libc::ESTALE)))
 }
 
 fn cas_flags(f: &File, expected: u32, new: u32) -> io::Result<()> {
@@ -569,11 +582,7 @@ impl Probe {
                 map.poke(self.data[0]);
             }
             let gen = show(&gen_count(&f));
-            // The gencount reads as 0 while mapped, so find the real one by trying a few
-            let r = (0..16)
-                .map(|gen| make_compressed(&f, gen))
-                .find(|r| !matches!(r, Err(e) if e.raw_os_error() == Some(libc::ESTALE)))
-                .unwrap_or_else(|| Err(io::Error::from_raw_os_error(libc::ESTALE)));
+            let r = make_compressed_any_gen(&f);
             line(
                 &format!("mapped writable, dirtied first={touch_first}: commit"),
                 format!("{} [gen reads {gen}]", show_ok(&r)),
@@ -613,48 +622,96 @@ impl Probe {
         Ok(())
     }
 
-    fn running_executable(&self) -> io::Result<()> {
-        let exe = env::current_exe()?;
-        let data = fs::read(&exe)?;
-        let path = self.dir.join("running");
-        fs::copy(&exe, &path)?;
-        let mut child = Command::new(&path)
-            .arg("--wait")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        // Wait for it to actually be running
-        let mut ready = [0];
-        child.stdout.take().unwrap().read_exact(&mut ready)?;
-        // Opening for write may fail with ETXTBSY
-        line(
-            "open O_RDWR while running",
-            show_ok(&open_rw(&path).map(drop)),
-        );
-        let f = File::open(&path)?;
-        line(
-            "FD_ONLY_OPEN_ONCE while running",
-            show_ok(&only_open_once(&f)),
-        );
-        match prepare(&f, &data) {
-            Ok(()) => {
-                let gen = gen_count(&f).unwrap_or(1);
-                let r = make_compressed(&f, gen);
-                line("compress while running (hope EBUSY)", show_ok(&r));
+    /// Which step, if any, stops an executable from being run again?
+    ///
+    /// Each step gets its own copy of the executable, since the damage sticks to the inode.
+    fn executables(&self) -> io::Result<()> {
+        type Step = fn(&Path, &[u8]) -> io::Result<()>;
+        let steps: [(&str, Step); 8] = [
+            ("nothing (control)", |_, _| Ok(())),
+            ("open O_RDWR and close", |p, _| open_rw(p).map(drop)),
+            ("write + remove unrelated xattr", |p, _| {
+                let f = File::open(p)?;
+                set_xattr(&f, c"applesauce.probe", b"x", 0)?;
+                remove_xattr(&f, c"applesauce.probe")
+            }),
+            ("write + remove decmpfs xattr", |p, data| {
+                let f = File::open(p)?;
+                set_xattr(&f, DECMPFS, &payload(data).0, 0)?;
+                remove_xattr(&f, DECMPFS)
+            }),
+            ("write + remove resource fork", |p, _| {
+                let f = File::open(p)?;
+                set_xattr(&f, RSRC, &[1; 300], 0)?;
+                remove_xattr(&f, RSRC)
+            }),
+            ("F_MAKECOMPRESSED, O_RDONLY fd", |p, data| {
+                let f = File::open(p)?;
+                let r = prepare(&f, data).and_then(|()| make_compressed_any_gen(&f));
                 if r.is_err() {
                     unprepare(&f);
                 }
+                r
+            }),
+            ("CAS flags, O_RDONLY fd", |p, data| {
+                let f = File::open(p)?;
+                prepare(&f, data)?;
+                let flags = f.metadata()?.st_flags();
+                cas_flags(&f, flags, flags | libc::UF_COMPRESSED)
+            }),
+            ("replaced by rename (today)", |p, data| {
+                let tmp = p.with_extension("tmp");
+                write_compressed(&tmp, data)?;
+                fs::set_permissions(&tmp, fs::metadata(p)?.permissions())?;
+                fs::rename(&tmp, p)
+            }),
+        ];
+        let exe = env::current_exe()?;
+        let data = fs::read(&exe)?;
+        for state in ["never run", "run before, not running", "running"] {
+            println!("\n  ### {state}");
+            for (i, (name, step)) in steps.iter().enumerate() {
+                let path = self.dir.join(format!("exe-{}-{i}", state.len()));
+                fs::copy(&exe, &path)?;
+                let mut child = None;
+                if state != "never run" {
+                    let mut c = Command::new(&path)
+                        .arg("--wait")
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .spawn()?;
+                    // Wait for it to actually be running
+                    c.stdout.take().unwrap().read_exact(&mut [0])?;
+                    if state == "running" {
+                        child = Some(c);
+                    } else {
+                        drop(c.stdin.take());
+                        c.wait()?;
+                    }
+                }
+                let once = show_ok(&File::open(&path).and_then(|f| only_open_once(&f)));
+                let r = step(&path, &data);
+                line(name, format!("{} [open-once before: {once}]", show_ok(&r)));
+                if let Some(mut child) = child {
+                    drop(child.stdin.take());
+                    line("  running process", child.wait()?);
+                }
+                let run = |path: &Path| {
+                    let r = Command::new(path)
+                        .arg("--wait")
+                        .stdin(Stdio::null())
+                        .output();
+                    show(&r.map(|o| o.status))
+                };
+                line("  run again", run(&path));
+                line("  file", describe(&path, &data));
+                // Same contents, new inode
+                let copy = path.with_extension("copy");
+                fs::write(&copy, fs::read(&path)?)?;
+                fs::set_permissions(&copy, fs::metadata(&path)?.permissions())?;
+                line("  run a copy", run(&copy));
             }
-            Err(e) => line("writing xattrs while running", errno_name(&e)),
         }
-        line("  file", describe(&path, &data));
-        drop(child.stdin.take());
-        line("  running process exit", child.wait()?);
-        let again = Command::new(&path)
-            .arg("--wait")
-            .stdin(Stdio::null())
-            .output();
-        line("  running it again", show(&again.map(|o| o.status)));
         Ok(())
     }
 
@@ -1087,7 +1144,7 @@ fn main() -> io::Result<()> {
     );
     p.section("Held open across a commit", Probe::held_across_commit);
     p.section("Hard links and clones", Probe::links_and_clones);
-    p.section("Running executable", Probe::running_executable);
+    p.section("Executables", Probe::executables);
     p.section("FSIOC_CAS_BSDFLAGS and fchflags", Probe::cas_flags);
     p.section("FSIOC_FD_ONLY_OPEN_ONCE", Probe::open_once);
     p.section(
@@ -1095,8 +1152,10 @@ fn main() -> io::Result<()> {
         Probe::kernel_decompress,
     );
     p.section("Sync cost", Probe::sync_cost);
-    p.section("Concurrent writer stress test", |p| {
-        p.stress(Duration::from_secs(seconds))
-    });
+    if seconds > 0 {
+        p.section("Concurrent writer stress test", |p| {
+            p.stress(Duration::from_secs(seconds))
+        });
+    }
     Ok(())
 }
