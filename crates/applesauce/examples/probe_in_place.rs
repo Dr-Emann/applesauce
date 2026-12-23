@@ -847,6 +847,42 @@ impl Probe {
         Ok(())
     }
 
+    /// Describe any damage outside of the first 8 bytes, which is all the stress test writes to
+    fn stress_damage(&self, path: &Path) -> Option<String> {
+        // Read twice, to tell a passing problem from lasting damage. Nothing else uses it any more.
+        let look = || {
+            let found = match fs::read(path) {
+                Ok(found) => found,
+                Err(e) => return Some(format!("read failed: {}", errno_name(&e))),
+            };
+            let bad: Vec<usize> = (8..LEN)
+                .filter(|&i| found.get(i) != Some(&self.data[i]))
+                .collect();
+            let (Some(first), Some(last)) = (bad.first(), bad.last()) else {
+                return (found.len() != LEN).then(|| format!("read {} bytes", found.len()));
+            };
+            let zeros = bad.iter().filter(|&&i| found.get(i) == Some(&0)).count();
+            Some(format!(
+                "read {} bytes, {} wrong in {first}..={last}, {zeros} of them zero",
+                found.len(),
+                bad.len(),
+            ))
+        };
+        let first = look()?;
+        thread::sleep(Duration::from_millis(100));
+        let second = look().unwrap_or_else(|| "INTACT".to_owned());
+        let state = match fs::metadata(path) {
+            Ok(m) => format!(
+                "compressed={} size={} blocks={}",
+                m.st_flags() & libc::UF_COMPRESSED != 0,
+                m.len(),
+                m.blocks()
+            ),
+            Err(e) => errno_name(&e),
+        };
+        Some(format!("{first}; read again: {second}; {state}"))
+    }
+
     fn stress(&self, duration: Duration) -> io::Result<()> {
         println!(
             "  {PAIRS} pairs of threads: one writes a file, and checks that its write survived,"
@@ -901,10 +937,14 @@ impl Probe {
             );
             line("writer errors", format!("{:?}", report.errors));
             // The writer only touches the first 8 bytes
-            let intact = paths.iter().all(|path| {
-                fs::read(path).is_ok_and(|end| end.len() == LEN && end[8..] == self.data[8..])
-            });
-            line("rest of the files intact", intact);
+            let damage: Vec<_> = paths
+                .iter()
+                .filter_map(|path| self.stress_damage(path))
+                .collect();
+            line("rest of the files intact", damage.is_empty());
+            for damage in damage {
+                line("  DAMAGED", damage);
+            }
         }
         Ok(())
     }
