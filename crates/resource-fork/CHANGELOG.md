@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.11](https://github.com/Dr-Emann/applesauce/compare/resource-fork-v0.3.10...resource-fork-v0.3.11) - 2026-12-23
+
+### Other
+- Benchmark resource fork writes with larger buffers (by @Dr-Emann) - #281
+- Write resource forks in chunks in benchmark (by @Dr-Emann) - #281
+
 ## [0.3.10](https://github.com/Dr-Emann/applesauce/compare/resource-fork-v0.3.9...resource-fork-v0.3.10) - 2026-04-06
 
 ### Other
