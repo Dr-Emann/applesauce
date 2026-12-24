@@ -24,7 +24,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Barrier;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use std::{env, hint, mem, ptr, thread};
@@ -908,6 +908,9 @@ impl Probe {
         let commit_delay = Duration::from_nanos(u64::from(*rng % 60_000));
         let write_delay = Duration::from_nanos(u64::from((*rng >> 16) % 60_000));
 
+        WRITER_PHASE.store(0, Ordering::Relaxed);
+        COMMIT_PHASE.store(0, Ordering::Relaxed);
+        ROUND.fetch_add(1, Ordering::Relaxed);
         let barrier = Barrier::new(2);
         let committed = AtomicBool::new(false);
         let (commit, write) = thread::scope(|s| {
@@ -919,19 +922,28 @@ impl Probe {
                     }
                 }
                 spin(write_delay);
+                WRITER_PHASE.store(1, Ordering::Relaxed);
                 let open_start = Instant::now();
                 let fd = match held {
                     Some(fd) => Ok(fd),
                     None => open_rw(path),
                 };
                 let open_end = Instant::now();
-                let r = fd.and_then(|fd| fd.write_all_at(&written, 0));
+                WRITER_PHASE.store(2, Ordering::Relaxed);
+                let r = fd.and_then(|fd| {
+                    let r = fd.write_all_at(&written, 0);
+                    WRITER_PHASE.store(3, Ordering::Relaxed);
+                    r
+                });
+                WRITER_PHASE.store(4, Ordering::Relaxed);
                 (r, open_start, open_end)
             });
             barrier.wait();
             spin(commit_delay);
             let start = Instant::now();
+            COMMIT_PHASE.store(1, Ordering::Relaxed);
             let r = make_compressed(&f, gen);
+            COMMIT_PHASE.store(2, Ordering::Relaxed);
             let end = Instant::now();
             committed.store(true, Ordering::Release);
             ((r, start, end), writer.join().unwrap())
@@ -1068,6 +1080,37 @@ impl Probe {
             }
         }
         Ok(())
+    }
+}
+
+/// What each side of the current single shot round is doing, to report where it hangs
+static WRITER_PHASE: AtomicUsize = AtomicUsize::new(0);
+static COMMIT_PHASE: AtomicUsize = AtomicUsize::new(0);
+static ROUND: AtomicUsize = AtomicUsize::new(0);
+
+/// Report it if the single shot test stops making progress
+///
+/// The hung threads may be stuck in the kernel, so nothing can be done about it.
+fn watch_for_hang(done: &AtomicBool) {
+    let mut last = (0, Instant::now());
+    while !done.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(100));
+        let round = ROUND.load(Ordering::Relaxed);
+        if round != last.0 {
+            last = (round, Instant::now());
+        } else if last.1.elapsed() > Duration::from_secs(10) {
+            let writer = ["not started", "in open", "in write", "in close", "done"];
+            let commit = ["not started", "in F_MAKECOMPRESSED", "done"];
+            line(
+                "HUNG",
+                format!(
+                    "round {round}: writer {}, commit {}",
+                    writer[WRITER_PHASE.load(Ordering::Relaxed)],
+                    commit[COMMIT_PHASE.load(Ordering::Relaxed)],
+                ),
+            );
+            return;
+        }
     }
 }
 
@@ -1347,7 +1390,13 @@ fn main() -> io::Result<()> {
     p.section("Sync cost", Probe::sync_cost);
     if seconds > 0 {
         p.section("Which part of the race loses writes?", |p| {
-            p.single_shot(Duration::from_secs(seconds))
+            let done = AtomicBool::new(false);
+            thread::scope(|s| {
+                s.spawn(|| watch_for_hang(&done));
+                let r = p.single_shot(Duration::from_secs(seconds));
+                done.store(true, Ordering::Relaxed);
+                r
+            })
         });
         p.section("Concurrent writer stress test", |p| {
             p.stress(Duration::from_secs(seconds))

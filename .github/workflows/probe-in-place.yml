@@ -18,27 +18,39 @@ jobs:
       fail-fast: false
       matrix:
         runner: [macos-15, macos-15-intel, macos-26]
+        fs: [apfs, hfs]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - name: Build
         run: cargo build -p applesauce --example probe_in_place
-      - name: Probe APFS
+      - name: Create HFS+ volume
+        if: matrix.fs == 'hfs'
         run: |
-          set -o pipefail
-          target/debug/examples/probe_in_place "$RUNNER_TEMP" | tee apfs.txt
-      - name: Probe HFS+
-        if: always()
-        run: |
-          set -o pipefail
           hdiutil create -size 200m -fs HFS+ -volname probehfs "$RUNNER_TEMP/hfs.dmg"
+          mkdir -p "$RUNNER_TEMP/hfs"
           hdiutil attach -nobrowse -mountpoint "$RUNNER_TEMP/hfs" "$RUNNER_TEMP/hfs.dmg"
-          target/debug/examples/probe_in_place "$RUNNER_TEMP/hfs" | tee hfs.txt
-      - name: Summary
-        if: always()
+      # The probe can get stuck in the kernel, where it can't be killed. So never wait for it
+      # without a limit, or the job hangs too, and loses its log.
+      - name: Probe
         run: |
-          for f in apfs hfs; do
-            { echo "## $f"; echo '```'; cat "$f.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          dir="$RUNNER_TEMP"
+          if [ "${{ matrix.fs }}" = hfs ]; then dir="$RUNNER_TEMP/hfs"; fi
+          nohup target/debug/examples/probe_in_place "$dir" > probe.txt 2>&1 < /dev/null &
+          pid=$!
+          for _ in $(seq 150); do
+            kill -0 $pid 2>/dev/null || break
+            if grep -q HUNG probe.txt; then break; fi
+            sleep 1
           done
+          cat probe.txt
+          { echo '```'; cat probe.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          if kill -0 $pid 2>/dev/null; then
+            echo "STILL RUNNING, kernel stacks:"
+            sudo spindump $pid 2 -o "$PWD/spindump.txt" > /dev/null 2>&1 &
+            sleep 25
+            grep -A 150 '^Process: *probe_in_place' spindump.txt || true
+            kill -9 $pid || true
+          fi
