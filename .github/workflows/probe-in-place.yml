@@ -12,6 +12,11 @@ on:
 permissions:
   contents: read
 
+# macOS runners are scarce: don't keep them busy with outdated versions of the probe
+concurrency:
+  group: probe-in-place-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   probe:
     strategy:
