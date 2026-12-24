@@ -25,8 +25,9 @@ use std::os::unix::fs::{FileExt, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Barrier;
 use std::time::{Duration, Instant, UNIX_EPOCH};
-use std::{env, mem, ptr, thread};
+use std::{env, hint, mem, ptr, thread};
 
 const F_MAKECOMPRESSED: libc::c_int = 80;
 const F_BARRIERFSYNC: libc::c_int = 85;
@@ -847,6 +848,126 @@ impl Probe {
         Ok(())
     }
 
+    /// Find out which part of the race loses writes: one write and one commit per new file
+    fn single_shot(&self, duration: Duration) -> io::Result<()> {
+        println!("  Each round uses a new file, with one write racing one F_MAKECOMPRESSED.");
+        println!("  Opening a compressed file for writing makes the kernel decompress it, so if");
+        println!("  the fd was opened before the commit, decompression can't be to blame.");
+        for (name, mode) in [
+            ("fd opened before the race, write vs commit", Race::Write),
+            ("open + write vs commit", Race::OpenAndWrite),
+            ("open + write after the commit (control)", Race::After),
+        ] {
+            println!("\n  ### {name}");
+            let mut counts = Counts::new();
+            let mut damaged = Vec::new();
+            let mut rng = 0x2545_F491u32;
+            let start = Instant::now();
+            let mut rounds = 0u64;
+            while start.elapsed() < duration {
+                rounds += 1;
+                let path = self.dir.join("single-shot");
+                let _ = fs::remove_file(&path);
+                fs::write(&path, &self.data)?;
+                let (outcome, damage) = self.single_shot_round(&path, mode, &mut rng, rounds)?;
+                *counts.entry(outcome).or_default() += 1;
+                damaged.extend(damage);
+            }
+            line("rounds", rounds);
+            for (outcome, count) in &counts {
+                println!("    {count:>7}  {outcome}");
+            }
+            line("rounds with damage", damaged.len());
+            for damage in damaged.iter().take(10) {
+                line("  DAMAGED", damage);
+            }
+        }
+        Ok(())
+    }
+
+    fn single_shot_round(
+        &self,
+        path: &Path,
+        mode: Race,
+        rng: &mut u32,
+        round: u64,
+    ) -> io::Result<(String, Option<String>)> {
+        let f = File::open(path)?;
+        let gen = prepare_and_verify(&f)?
+            .ok_or_else(|| io::Error::other("file changed without a writer"))?;
+        let held = match mode {
+            Race::Write => Some(open_rw(path)?),
+            Race::OpenAndWrite | Race::After => None,
+        };
+        // Never matches the original contents
+        let written = (round | 1 << 63).to_le_bytes();
+        *rng ^= *rng << 13;
+        *rng ^= *rng >> 17;
+        *rng ^= *rng << 5;
+        // Vary which side goes first, and by how much
+        let commit_delay = Duration::from_nanos(u64::from(*rng % 60_000));
+        let write_delay = Duration::from_nanos(u64::from((*rng >> 16) % 60_000));
+
+        let barrier = Barrier::new(2);
+        let committed = AtomicBool::new(false);
+        let (commit, write) = thread::scope(|s| {
+            let writer = s.spawn(|| {
+                barrier.wait();
+                if mode == Race::After {
+                    while !committed.load(Ordering::Acquire) {
+                        hint::spin_loop();
+                    }
+                }
+                spin(write_delay);
+                let open_start = Instant::now();
+                let fd = match held {
+                    Some(fd) => Ok(fd),
+                    None => open_rw(path),
+                };
+                let open_end = Instant::now();
+                let r = fd.and_then(|fd| fd.write_all_at(&written, 0));
+                (r, open_start, open_end)
+            });
+            barrier.wait();
+            spin(commit_delay);
+            let start = Instant::now();
+            let r = make_compressed(&f, gen);
+            let end = Instant::now();
+            committed.store(true, Ordering::Release);
+            ((r, start, end), writer.join().unwrap())
+        });
+
+        let opened = if mode == Race::Write || write.2 <= commit.1 {
+            "before commit"
+        } else if write.1 >= commit.2 {
+            "after commit"
+        } else {
+            "during commit"
+        };
+        let found = fs::read(path)?;
+        let expected_rest = &self.data[8..];
+        let kept = match found.get(..8) {
+            Some(b) if b == written => "write kept",
+            Some(b) if b == &self.data[..8] => match write.0 {
+                Ok(()) => "LOST",
+                Err(_) => "unchanged",
+            },
+            _ => "GARBAGE",
+        };
+        let outcome = format!(
+            "opened {opened}: commit {}, write {} => {kept}",
+            show_ok(&commit.0),
+            show_ok(&write.0),
+        );
+        let damage = (found.get(8..) != Some(expected_rest)).then(|| {
+            let detail = self
+                .stress_damage(path)
+                .unwrap_or_else(|| "INTACT when read again".to_owned());
+            format!("{outcome}; first read {} bytes; {detail}", found.len())
+        });
+        Ok((outcome, damage))
+    }
+
     /// Describe any damage outside of the first 8 bytes, which is all the stress test writes to
     fn stress_damage(&self, path: &Path) -> Option<String> {
         // Read twice, to tell a passing problem from lasting damage. Nothing else uses it any more.
@@ -947,6 +1068,21 @@ impl Probe {
             }
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Race {
+    Write,
+    OpenAndWrite,
+    After,
+}
+
+/// Sleeping isn't precise enough to hit a window of a few microseconds
+fn spin(duration: Duration) {
+    let start = Instant::now();
+    while start.elapsed() < duration {
+        hint::spin_loop();
     }
 }
 
@@ -1210,6 +1346,9 @@ fn main() -> io::Result<()> {
     );
     p.section("Sync cost", Probe::sync_cost);
     if seconds > 0 {
+        p.section("Which part of the race loses writes?", |p| {
+            p.single_shot(Duration::from_secs(seconds))
+        });
         p.section("Concurrent writer stress test", |p| {
             p.stress(Duration::from_secs(seconds))
         });
