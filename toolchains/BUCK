@@ -10,11 +10,21 @@ load(":lints.bzl", "workspace_lints")
 # only come with Apple's SDK. That is all this is for: zig itself is not used,
 # so the host platform of the archive doesn't matter. Before updating it, check
 # that the lld of current Linux distributions can still read the stubs.
-http_archive(
-    name = "zig",
+http_file(
+    name = "zig.whl",
+    has_content_based_path = True,
     sha256 = "806316453d1ede7174ed3fefb8e5348154629089c3bb5fe812dfd0e172fac130",
-    type = "zip",
     urls = ["https://files.pythonhosted.org/packages/db/81/f9f5c7fd68d80b8edff2a641a1c95ac4125356387d298374227040b8e1e8/ziglang-0.15.2-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.musllinux_1_1_x86_64.whl"],
+)
+
+# Only the parts of the archive that are used: 8 MB of 470 MB.
+genrule(
+    name = "zig-libc",
+    out = "libc",
+    cmd = " ".join([
+        "unzip -q $(location :zig.whl) 'ziglang/lib/libc/include/any-macos-any/*' 'ziglang/lib/libc/darwin/*' -d $TMP &&",
+        "mv $TMP/ziglang/lib/libc $OUT",
+    ]),
 )
 
 # The few headers and library stubs that zig leaves out.
@@ -42,7 +52,7 @@ _COMPILER_FLAGS = ["-g"] + select({
     "root//config:build_mode[release]": ["-O3"],
 }) + _MACOS_TARGET + select_map(_CROSS_COMPILING_TO_MACOS, lambda cross: [
     "-nostdlibinc",
-    "-isystem$(location :zig)/ziglang/lib/libc/include/any-macos-any",
+    "-isystem$(location :zig-libc)/include/any-macos-any",
     "-isystem$(location :macos-sysroot)/macos-sysroot/include",
 ] if cross else [])
 
@@ -58,7 +68,7 @@ system_cxx_toolchain(
     cxx_flags = _COMPILER_FLAGS,
     link_flags = _MACOS_TARGET + select_map(_CROSS_COMPILING_TO_MACOS, lambda cross: [
         "-fuse-ld=lld",
-        "-L$(location :zig)/ziglang/lib/libc/darwin",
+        "-L$(location :zig-libc)/darwin",
         "-L$(location :macos-sysroot)/macos-sysroot/lib",
     ] if cross else []),
     link_style = "static",

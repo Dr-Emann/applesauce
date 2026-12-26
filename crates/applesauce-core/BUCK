@@ -1,3 +1,5 @@
+load("//config:rust.bzl", "INCREMENTAL")
+
 _FEATURES = [
     "lzfse",
     "lzvn",
@@ -15,6 +17,7 @@ rust_library(
     name = "applesauce-core",
     srcs = glob(["src/**/*.rs"]),
     features = _FEATURES,
+    incremental_enabled = INCREMENTAL,
     tests = [
         ":core_tests",
         ":unit_tests",
@@ -28,6 +31,7 @@ rust_test(
     srcs = glob(["src/**/*.rs"]),
     crate = "applesauce_core",
     features = _FEATURES,
+    incremental_enabled = INCREMENTAL,
     deps = _DEPS + ["//third-party:rand"],
 )
 
@@ -36,6 +40,7 @@ rust_test(
     srcs = glob(["tests/**/*.rs"]),
     crate_root = "tests/core_tests.rs",
     features = _FEATURES,
+    incremental_enabled = INCREMENTAL,
     deps = [
         ":applesauce-core",
         "//third-party:rand",

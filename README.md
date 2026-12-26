@@ -68,7 +68,7 @@ rustup target add aarch64-apple-darwin
 ./buck2 build //crates/applesauce-cli:applesauce --target-platforms //platforms:macos-arm64
 ```
 
-On Linux, this also needs `lld` and `llvm-ar`. The macOS headers and library stubs
+On Linux, this also needs `lld`, `llvm-ar` and `unzip`. The macOS headers and library stubs
 are downloaded during the build.
 
 </details>

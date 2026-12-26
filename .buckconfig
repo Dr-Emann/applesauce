@@ -22,6 +22,11 @@
     target:prelude//...->prelude//platforms:default \
     target:toolchains//...->prelude//platforms:default
 
+# Remember what was built when the daemon restarts, e.g. after a reboot.
+# Build scripts are the exception: Buck2 always runs those again.
+[buck2]
+  sqlite_dep_file_state = true
+
 [build]
   execution_platforms = prelude//platforms:default
 

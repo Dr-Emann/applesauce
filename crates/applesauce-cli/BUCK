@@ -1,3 +1,4 @@
+load("//config:rust.bzl", "INCREMENTAL")
 load(":Cargo.toml", cargo = "value")
 
 _SRCS = glob(["src/**/*.rs"])
@@ -33,6 +34,7 @@ rust_binary(
     srcs = _SRCS,
     env = _ENV,
     features = _FEATURES,
+    incremental_enabled = INCREMENTAL,
     target_compatible_with = ["prelude//os:macos"],
     visibility = ["PUBLIC"],
     deps = _DEPS,
@@ -43,6 +45,7 @@ rust_test(
     srcs = _SRCS,
     env = _ENV,
     features = _FEATURES,
+    incremental_enabled = INCREMENTAL,
     target_compatible_with = ["prelude//os:macos"],
     deps = _DEPS,
 )

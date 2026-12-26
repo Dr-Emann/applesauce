@@ -1,6 +1,9 @@
+load("//config:rust.bzl", "INCREMENTAL")
+
 rust_library(
     name = "resource-fork",
     srcs = glob(["src/**/*.rs"]),
+    incremental_enabled = INCREMENTAL,
     target_compatible_with = ["prelude//os:macos"],
     tests = [":unit_tests"],
     visibility = ["PUBLIC"],
@@ -11,6 +14,7 @@ rust_test(
     name = "unit_tests",
     srcs = glob(["src/**/*.rs"]),
     crate = "resource_fork",
+    incremental_enabled = INCREMENTAL,
     target_compatible_with = ["prelude//os:macos"],
     deps = [
         "//third-party:libc",
