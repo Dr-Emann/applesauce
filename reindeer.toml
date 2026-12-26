@@ -1,0 +1,35 @@
+# Generates `third-party/BUCK` from the dependencies of the Cargo workspace, so
+# Cargo.toml and Cargo.lock stay the only place where dependencies are declared.
+#
+# Run `./reindeer buckify` after changing any of them.
+
+manifest_path = "Cargo.toml"
+third_party_dir = "third-party"
+
+# Download crates from crates.io at build time rather than checking them in.
+vendor = false
+
+# A build script has to be looked at before it is run or ignored: see
+# third-party/fixups.
+unresolved_fixup_error = true
+
+[buck]
+rust_library = "cargo.rust_library"
+rust_binary = "cargo.rust_binary"
+buckfile_imports = """
+load("@prelude//rust:cargo_buildscript.bzl", "buildscript_run")
+load("@prelude//rust:cargo_package.bzl", "cargo")
+"""
+
+# applesauce itself only works on macOS, but applesauce-core is portable.
+[platform.macos-arm64]
+target = "aarch64-apple-darwin"
+
+[platform.macos-x86_64]
+target = "x86_64-apple-darwin"
+
+[platform.linux-arm64]
+target = "aarch64-unknown-linux-gnu"
+
+[platform.linux-x86_64]
+target = "x86_64-unknown-linux-gnu"

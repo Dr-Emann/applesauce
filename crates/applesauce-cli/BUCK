@@ -1,0 +1,48 @@
+load(":Cargo.toml", cargo = "value")
+
+_SRCS = glob(["src/**/*.rs"])
+
+# clap gets the output of `--version` and `--help` from these.
+_ENV = {
+    "CARGO_PKG_AUTHORS": "",
+    "CARGO_PKG_DESCRIPTION": cargo["package"]["description"],
+    "CARGO_PKG_NAME": cargo["package"]["name"],
+    "CARGO_PKG_VERSION": cargo["package"]["version"],
+}
+
+_FEATURES = [
+    "lzfse",
+    "lzvn",
+    "zlib",
+]
+
+_DEPS = [
+    "//crates/applesauce:applesauce",
+    "//third-party:cfg-if",
+    "//third-party:clap",
+    "//third-party:humansize",
+    "//third-party:indicatif",
+    "//third-party:tikv-jemallocator",
+    "//third-party:tracing",
+    "//third-party:tracing-chrome",
+    "//third-party:tracing-subscriber",
+]
+
+rust_binary(
+    name = "applesauce",
+    srcs = _SRCS,
+    env = _ENV,
+    features = _FEATURES,
+    target_compatible_with = ["prelude//os:macos"],
+    visibility = ["PUBLIC"],
+    deps = _DEPS,
+)
+
+rust_test(
+    name = "unit_tests",
+    srcs = _SRCS,
+    env = _ENV,
+    features = _FEATURES,
+    target_compatible_with = ["prelude//os:macos"],
+    deps = _DEPS,
+)

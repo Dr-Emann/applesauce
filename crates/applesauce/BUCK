@@ -1,0 +1,40 @@
+_FEATURES = [
+    "lzfse",
+    "lzvn",
+    "zlib",
+]
+
+_DEPS = [
+    "//crates/applesauce-core:applesauce-core",
+    "//crates/resource-fork:resource-fork",
+    "//third-party:crossbeam-channel",
+    "//third-party:dashmap",
+    "//third-party:jwalk",
+    "//third-party:libc",
+    "//third-party:memchr",
+    "//third-party:oneshot",
+    "//third-party:tempfile",
+    "//third-party:tracing",
+]
+
+rust_library(
+    name = "applesauce",
+    srcs = glob(["src/**/*.rs"]),
+    features = _FEATURES,
+    target_compatible_with = ["prelude//os:macos"],
+    tests = [":unit_tests"],
+    visibility = ["PUBLIC"],
+    deps = _DEPS,
+)
+
+rust_test(
+    name = "unit_tests",
+    srcs = glob(["src/**/*.rs"]),
+    crate = "applesauce",
+    features = _FEATURES,
+    target_compatible_with = ["prelude//os:macos"],
+    deps = _DEPS + [
+        "//third-party:sha2",
+        "//third-party:walkdir",
+    ],
+)

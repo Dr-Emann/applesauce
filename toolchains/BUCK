@@ -1,0 +1,109 @@
+load("@prelude//tests:test_toolchain.bzl", "noop_test_toolchain")
+load("@prelude//toolchains:cxx.bzl", "system_cxx_toolchain")
+load("@prelude//toolchains:genrule.bzl", "system_genrule_toolchain")
+load("@prelude//toolchains:python.bzl", "system_python_bootstrap_toolchain")
+load("@prelude//toolchains:remote_test_execution.bzl", "remote_test_execution_toolchain")
+load("@prelude//toolchains:rust.bzl", "system_rust_toolchain")
+load(":lints.bzl", "workspace_lints")
+
+# Zig is distributed with the macOS headers and library stubs, which otherwise
+# only come with Apple's SDK. That is all this is for: zig itself is not used,
+# so the host platform of the archive doesn't matter. Before updating it, check
+# that the lld of current Linux distributions can still read the stubs.
+http_archive(
+    name = "zig",
+    sha256 = "806316453d1ede7174ed3fefb8e5348154629089c3bb5fe812dfd0e172fac130",
+    type = "zip",
+    urls = ["https://files.pythonhosted.org/packages/db/81/f9f5c7fd68d80b8edff2a641a1c95ac4125356387d298374227040b8e1e8/ziglang-0.15.2-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.musllinux_1_1_x86_64.whl"],
+)
+
+# The few headers and library stubs that zig leaves out.
+filegroup(
+    name = "macos-sysroot",
+    srcs = glob(["macos-sysroot/**/*"]),
+)
+
+_CROSS_COMPILING_TO_MACOS = select({
+    "DEFAULT": False,
+    "prelude//os:macos": not host_info().os.is_macos,
+})
+
+# With the oldest macOS that Rust supports.
+_MACOS_TARGET = select({
+    "DEFAULT": [],
+    "prelude//os:macos": select({
+        "prelude//cpu:arm64": ["--target=arm64-apple-macos11"],
+        "prelude//cpu:x86_64": ["--target=x86_64-apple-macos10.12"],
+    }),
+})
+
+_COMPILER_FLAGS = ["-g"] + select({
+    "root//config:build_mode[debug]": ["-O0"],
+    "root//config:build_mode[release]": ["-O3"],
+}) + _MACOS_TARGET + select_map(_CROSS_COMPILING_TO_MACOS, lambda cross: [
+    "-nostdlibinc",
+    "-isystem$(location :zig)/ziglang/lib/libc/include/any-macos-any",
+    "-isystem$(location :macos-sysroot)/macos-sysroot/include",
+] if cross else [])
+
+# The system's clang: on macOS, the one from the Xcode command line tools. The
+# paths are absolute because the prelude doesn't search PATH for the tools that
+# it passes to build scripts.
+system_cxx_toolchain(
+    name = "cxx",
+    archiver = select_map(_CROSS_COMPILING_TO_MACOS, lambda cross: "/usr/bin/llvm-ar" if cross else "/usr/bin/ar"),
+    c_flags = _COMPILER_FLAGS,
+    compiler = "/usr/bin/clang",
+    cxx_compiler = "/usr/bin/clang++",
+    cxx_flags = _COMPILER_FLAGS,
+    link_flags = _MACOS_TARGET + select_map(_CROSS_COMPILING_TO_MACOS, lambda cross: [
+        "-fuse-ld=lld",
+        "-L$(location :zig)/ziglang/lib/libc/darwin",
+        "-L$(location :macos-sysroot)/macos-sysroot/lib",
+    ] if cross else []),
+    link_style = "static",
+    linker = "/usr/bin/clang",  # Rather than clang++: nothing needs libc++.
+    visibility = ["PUBLIC"],
+)
+
+# The rustc on PATH, usually the one rustup picks. Not `rustup_rust_toolchain`:
+# with it, Buck2 links binaries rather than rustc, which rules out rustc's LTO.
+system_rust_toolchain(
+    name = "rust",
+    default_edition = "2021",
+    deny_lints = workspace_lints("deny"),
+    nightly_features = False,
+    # The flags match the profiles in Cargo.toml.
+    rustc_binary_flags = select({
+        "root//config:build_mode[debug]": [],
+        "root//config:build_mode[release]": ["-Clto=fat"],
+    }),
+    rustc_flags = ["-Cdebuginfo=2"] + select({
+        "root//config:build_mode[debug]": ["-Copt-level=0"],
+        "root//config:build_mode[release]": ["-Copt-level=3"],
+    }),
+    visibility = ["PUBLIC"],
+    warn_lints = workspace_lints("warn"),
+)
+
+# Runs the prelude's own build scripts.
+system_python_bootstrap_toolchain(
+    name = "python_bootstrap",
+    visibility = ["PUBLIC"],
+)
+
+system_genrule_toolchain(
+    name = "genrule",
+    visibility = ["PUBLIC"],
+)
+
+# Test rules need these two.
+noop_test_toolchain(
+    name = "test",
+    visibility = ["PUBLIC"],
+)
+
+remote_test_execution_toolchain(
+    name = "remote_test_execution",
+    visibility = ["PUBLIC"],
+)

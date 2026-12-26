@@ -1,0 +1,68 @@
+on: push
+
+name: Buck2
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: facebook/install-dotslash@v2
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - name: Check that third-party/BUCK is up to date
+        run: ./reindeer buckify && git diff --exit-code
+      - name: Run tests
+        run: ./buck2 test //crates/...
+      - name: Run tests in release mode
+        run: ./buck2 test //crates/... -m release
+      - name: Build for x86_64
+        run: ./buck2 build //crates/applesauce-cli:applesauce -m release --target-platforms //platforms:macos-x86_64
+
+  cross-compile:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        platform:
+          - macos-arm64
+          - macos-x86_64
+    steps:
+      - uses: actions/checkout@v6
+      - uses: facebook/install-dotslash@v2
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - name: Install clang and lld
+        run: sudo apt-get update && sudo apt-get install -y clang lld llvm
+
+      - name: Build
+        run: ./buck2 build //crates/applesauce-cli:applesauce -m release --target-platforms //platforms:${{ matrix.platform }} --out applesauce
+      - uses: actions/upload-artifact@v7
+        with:
+          name: applesauce-${{ matrix.platform }}
+          path: applesauce
+
+  # What was cross-compiled can only be run on macOS.
+  run-cross-compiled:
+    needs: cross-compile
+    runs-on: macos-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: applesauce-macos-arm64
+      - name: Compress and decompress a file
+        run: |
+          chmod +x applesauce
+          ./applesauce --version
+          seq 1 200000 > file
+          cp file expected
+          ./applesauce compress file
+          ./applesauce info file
+          cmp file expected
+          ./applesauce decompress file
+          cmp file expected

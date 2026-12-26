@@ -1,0 +1,2 @@
+# Only detects compilers older than Rust 1.78.
+buildscript.run = false

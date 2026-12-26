@@ -1,0 +1,6 @@
+--- !tapi-tbd
+# Part of libSystem, whose stub is in the zig archive.
+tbd-version: 4
+targets: [ arm64-macos, x86_64-macos ]
+install-name: '/usr/lib/libSystem.B.dylib'
+...

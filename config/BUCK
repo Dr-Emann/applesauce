@@ -1,0 +1,10 @@
+# Select a mode with the `debug` and `release` modifiers, declared in //PACKAGE.
+constraint(
+    name = "build_mode",
+    default = "debug",
+    values = [
+        "debug",
+        "release",
+    ],
+    visibility = ["PUBLIC"],
+)

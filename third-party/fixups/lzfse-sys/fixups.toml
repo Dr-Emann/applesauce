@@ -1,0 +1,11 @@
+# Only compiles the C library, which is the target below.
+buildscript.run = false
+
+[[cxx_library]]
+name = "lzfse"
+srcs = ["lzfse/src/*.c"]
+exclude = ["lzfse/src/lzfse_main.c"]
+headers = ["lzfse/src/*.h"]
+include_paths = ["lzfse/src"]
+compiler_flags = ["-w"]
+preferred_linkage = "static"

@@ -1,0 +1,17 @@
+# Runs jemalloc's configure and make, then links the result.
+[buildscript.run]
+rustc_link_lib = true
+rustc_link_search = true
+
+[buildscript.run.env]
+NUM_JOBS = "4"
+
+# The linker that the prelude tells clang to use is itself clang. On Linux, the
+# result is linked to the C runtime's startup files twice.
+['cfg(target_os = "linux")'.buildscript.run.env]
+LDFLAGS = "--ld-path=ld.lld"
+
+# The same as in //toolchains:cxx. Otherwise, the cc crate picks one that is too
+# old to link for.
+['cfg(all(target_os = "macos", target_arch = "x86_64"))'.buildscript.run.env]
+MACOSX_DEPLOYMENT_TARGET = "10.12"

@@ -1,0 +1,10 @@
+# Only compiles the C library, which is the target below.
+buildscript.run = false
+
+[[cxx_library]]
+name = "deflate"
+srcs = ["libdeflate/lib/**/*.c"]
+headers = ["libdeflate/**/*.h"]
+include_paths = ["libdeflate"]
+compiler_flags = ["-w"]
+preferred_linkage = "static"

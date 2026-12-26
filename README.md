@@ -40,6 +40,39 @@ To install Applesauce using Cargo, follow these steps:
 
 </details>
 
+### Manual build with Buck2
+
+<details>
+<summary>Details</summary>
+
+The `buck2` and `reindeer` files in this repository are
+[DotSlash](https://dotslash-cli.com) files, which download and run a pinned
+version of these tools. Besides DotSlash, the build uses the `rustc` and `clang`
+of the system.
+
+```console
+./buck2 build //crates/applesauce-cli:applesauce -m release --out applesauce
+./buck2 test //crates/...
+```
+
+Dependencies are still declared in the `Cargo.toml` files. After changing them or
+`Cargo.lock`, run `./reindeer buckify` to update `third-party/BUCK`. New
+dev-dependencies also have to be added to `third-party/Cargo.toml`, and new crates
+with a build script need a `fixups.toml` in `third-party/fixups`.
+
+To build for another architecture, or for macOS from Linux, install its standard
+library with `rustup target add`, and choose the platform:
+
+```console
+rustup target add aarch64-apple-darwin
+./buck2 build //crates/applesauce-cli:applesauce --target-platforms //platforms:macos-arm64
+```
+
+On Linux, this also needs `lld` and `llvm-ar`. The macOS headers and library stubs
+are downloaded during the build.
+
+</details>
+
 ## Usage
 
 To use Applesauce, run the following command:

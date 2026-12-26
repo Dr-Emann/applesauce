@@ -1,0 +1,6 @@
+--- !tapi-tbd
+# The libc crate links it, but we don't use any of its symbols.
+tbd-version: 4
+targets: [ arm64-macos, x86_64-macos ]
+install-name: '/usr/lib/libiconv.2.dylib'
+...

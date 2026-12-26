@@ -1029,6 +1029,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "third-party"
+version = "0.0.0"
+dependencies = [
+ "criterion",
+ "rand",
+ "sha2",
+ "walkdir",
+]
+
+[[package]]
 name = "thread_local"
 version = "1.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"

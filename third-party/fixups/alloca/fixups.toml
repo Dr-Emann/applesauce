@@ -1,0 +1,7 @@
+# Only compiles the C library, which is the target below.
+buildscript.run = false
+
+[[cxx_library]]
+name = "calloca"
+srcs = ["alloca.c"]
+preferred_linkage = "static"

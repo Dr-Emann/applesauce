@@ -1,0 +1,31 @@
+rust_library(
+    name = "resource-fork",
+    srcs = glob(["src/**/*.rs"]),
+    target_compatible_with = ["prelude//os:macos"],
+    tests = [":unit_tests"],
+    visibility = ["PUBLIC"],
+    deps = ["//third-party:libc"],
+)
+
+rust_test(
+    name = "unit_tests",
+    srcs = glob(["src/**/*.rs"]),
+    crate = "resource_fork",
+    target_compatible_with = ["prelude//os:macos"],
+    deps = [
+        "//third-party:libc",
+        "//third-party:tempfile",
+    ],
+)
+
+# ./buck2 run //crates/resource-fork:compare_impls -m release -- --bench
+rust_binary(
+    name = "compare_impls",
+    srcs = ["benches/compare_impls.rs"],
+    target_compatible_with = ["prelude//os:macos"],
+    deps = [
+        ":resource-fork",
+        "//third-party:criterion",
+        "//third-party:tempfile",
+    ],
+)

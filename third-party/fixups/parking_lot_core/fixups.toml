@@ -1,0 +1,2 @@
+# Only detects sanitizers.
+buildscript.run = false

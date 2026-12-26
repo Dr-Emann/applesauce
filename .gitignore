@@ -1,3 +1,5 @@
 /target
+/buck-out
+.buckconfig.local
 .idea/
 .DS_Store

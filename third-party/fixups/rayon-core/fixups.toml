@@ -1,0 +1,2 @@
+# Only there to allow `links = "rayon-core"`.
+buildscript.run = false

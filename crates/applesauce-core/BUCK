@@ -1,0 +1,55 @@
+_FEATURES = [
+    "lzfse",
+    "lzvn",
+    "zlib",
+]
+
+_DEPS = [
+    "//third-party:libc",
+    "//third-party:libdeflater",
+    "//third-party:lzfse-sys",
+    "//third-party:tracing",
+]
+
+rust_library(
+    name = "applesauce-core",
+    srcs = glob(["src/**/*.rs"]),
+    features = _FEATURES,
+    tests = [
+        ":core_tests",
+        ":unit_tests",
+    ],
+    visibility = ["PUBLIC"],
+    deps = _DEPS,
+)
+
+rust_test(
+    name = "unit_tests",
+    srcs = glob(["src/**/*.rs"]),
+    crate = "applesauce_core",
+    features = _FEATURES,
+    deps = _DEPS + ["//third-party:rand"],
+)
+
+rust_test(
+    name = "core_tests",
+    srcs = glob(["tests/**/*.rs"]),
+    crate_root = "tests/core_tests.rs",
+    features = _FEATURES,
+    deps = [
+        ":applesauce-core",
+        "//third-party:rand",
+    ],
+)
+
+# ./buck2 run //crates/applesauce-core:bench -m release -- --bench
+rust_binary(
+    name = "bench",
+    srcs = ["benches/bench.rs"],
+    features = _FEATURES,
+    deps = [
+        ":applesauce-core",
+        "//third-party:criterion",
+        "//third-party:rand",
+    ],
+)

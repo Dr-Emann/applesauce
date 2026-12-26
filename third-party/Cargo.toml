@@ -1,0 +1,20 @@
+# `reindeer buckify` generates Buck2 targets for the normal dependencies of the
+# workspace members, but not for their dev-dependencies. This package only
+# exists to depend on those, so that Buck2 can build our tests and benchmarks.
+[package]
+name = "third-party"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+criterion.workspace = true
+rand.workspace = true
+sha2.workspace = true
+walkdir.workspace = true
+
+[lints]
+workspace = true
