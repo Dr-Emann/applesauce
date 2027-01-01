@@ -131,6 +131,10 @@ harshly terminated.
 This is no replacement for backups: please do not use applesauce on files you
 cannot afford to lose.
 
+## Finder Integration
+
+[mac-finder-menu](https://github.com/sherman-yang/mac-finder-menu) adds "Compress (APFS Transparent)" to the Finder right-click menu and runs `applesauce compress --verify` on the selected files and folders.
+
 ## License
 
 Applesauce is licensed under the GNU General Public License version 3 (GPLv3).
